@@ -1,0 +1,4 @@
+#ifndef NEONEXUS_COMPAT_KIO_JOBUIDELEGATE_H
+#define NEONEXUS_COMPAT_KIO_JOBUIDELEGATE_H
+#include "jobclasses.h"
+#endif

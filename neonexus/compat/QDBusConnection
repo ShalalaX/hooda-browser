@@ -1,0 +1,74 @@
+#ifndef NEONEXUS_COMPAT_QDBUS_H
+#define NEONEXUS_COMPAT_QDBUS_H
+
+#include <QObject>
+#include <QString>
+#include <QVariant>
+#include <QVariantList>
+
+#ifndef Q_NOREPLY
+#define Q_NOREPLY
+#endif
+
+namespace QDBus {
+enum CallMode { NoBlock = 0, Block = 1, BlockWithGui = 2, AutoDetect = 3 };
+}
+
+class QDBusError {
+public:
+    bool isValid() const { return false; }
+    QString message() const { return QString(); }
+};
+
+class QDBusMessage {
+public:
+    static QDBusMessage createMethodCall(const QString &, const QString &, const QString &, const QString &) { return {}; }
+    QDBusMessage &operator<<(const QVariant &) { return *this; }
+    QVariantList arguments() const { return {}; }
+};
+
+template <typename T>
+class QDBusReply {
+public:
+    QDBusReply() = default;
+    QDBusReply(const QDBusMessage &) {}
+    explicit QDBusReply(const T &val) : m_valid(true), m_val(val) {}
+    bool isValid() const { return m_valid; }
+    T value() const { return m_val; }
+    operator T() const { return m_val; }
+    QDBusError error() const { return {}; }
+private:
+    bool m_valid = false;
+    T m_val{};
+};
+
+class QDBusConnection {
+public:
+    enum RegisterOption { ExportAllSlots = 1, ExportAllSignals = 2, ExportAllProperties = 4, ExportAdaptors = 8, ExportScriptableSlots = 16 };
+    static QDBusConnection sessionBus() { return {}; }
+    bool isConnected() const { return false; }
+    bool registerObject(const QString &, QObject *, int = 0) { return false; }
+    void unregisterObject(const QString &) {}
+    QDBusMessage call(const QDBusMessage &, QDBus::CallMode = QDBus::Block, int = -1) const { return {}; }
+    bool send(const QDBusMessage &) const { return false; }
+    bool connect(const QString &, const QString &, const QString &, const QString &, QObject *, const char *) { return false; }
+};
+
+class QDBusInterface : public QObject {
+public:
+    QDBusInterface(const QString &, const QString &, const QString & = QString(),
+                   const QDBusConnection & = QDBusConnection::sessionBus(), QObject *parent = nullptr)
+        : QObject(parent) {}
+    bool isValid() const { return false; }
+    template <typename... Args>
+    QDBusMessage call(const QString &, const Args &...) { return {}; }
+    template <typename... Args>
+    QDBusMessage call(QDBus::CallMode, const QString &, const Args &...) { return {}; }
+};
+
+class QDBusAbstractAdaptor : public QObject {
+public:
+    explicit QDBusAbstractAdaptor(QObject *parent = nullptr) : QObject(parent) {}
+};
+
+#endif

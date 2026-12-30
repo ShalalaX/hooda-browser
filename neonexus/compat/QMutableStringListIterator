@@ -1,0 +1,3 @@
+#include <QMutableListIterator>
+#include <QStringList>
+using QMutableStringListIterator = QMutableListIterator<QString>;

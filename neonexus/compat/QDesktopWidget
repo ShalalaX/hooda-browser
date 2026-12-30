@@ -1,0 +1,61 @@
+#ifndef NEONEXUS_COMPAT_QDESKTOPWIDGET_H
+#define NEONEXUS_COMPAT_QDESKTOPWIDGET_H
+
+#include <QApplication>
+#include <QGuiApplication>
+#include <QRect>
+#include <QScreen>
+#include <QWidget>
+
+class QDesktopWidget : public QWidget {
+public:
+    QRect screenGeometry(const QWidget *w = nullptr) const {
+        QScreen *s = (w && w->screen()) ? w->screen() : QGuiApplication::primaryScreen();
+        return s ? s->geometry() : QRect(0, 0, 1440, 900);
+    }
+    QRect screenGeometry(int) const {
+        QScreen *s = QGuiApplication::primaryScreen();
+        return s ? s->geometry() : QRect(0, 0, 1440, 900);
+    }
+    QRect screenGeometry(const QPoint &pt) const {
+        QScreen *s = QGuiApplication::screenAt(pt);
+        if (!s) s = QGuiApplication::primaryScreen();
+        return s ? s->geometry() : QRect(0, 0, 1440, 900);
+    }
+    QRect availableGeometry(const QWidget *w = nullptr) const {
+        QScreen *s = (w && w->screen()) ? w->screen() : QGuiApplication::primaryScreen();
+        return s ? s->availableGeometry() : QRect(0, 0, 1440, 900);
+    }
+    QRect availableGeometry(int) const {
+        QScreen *s = QGuiApplication::primaryScreen();
+        return s ? s->availableGeometry() : QRect(0, 0, 1440, 900);
+    }
+    int width() const { return screenGeometry().width(); }
+    int height() const { return screenGeometry().height(); }
+    int physicalDpiX() const {
+        QScreen *s = QGuiApplication::primaryScreen();
+        return s ? int(s->physicalDotsPerInchX()) : 96;
+    }
+    int physicalDpiY() const {
+        QScreen *s = QGuiApplication::primaryScreen();
+        return s ? int(s->physicalDotsPerInchY()) : 96;
+    }
+    int logicalDpiX() const {
+        QScreen *s = QGuiApplication::primaryScreen();
+        return s ? int(s->logicalDotsPerInchX()) : 96;
+    }
+    int logicalDpiY() const {
+        QScreen *s = QGuiApplication::primaryScreen();
+        return s ? int(s->logicalDotsPerInchY()) : 96;
+    }
+    int screenNumber(const QWidget * = nullptr) const { return 0; }
+    int screenNumber(const QPoint &) const { return 0; }
+    QWidget *screen(int = -1) { return this; }
+};
+
+inline QDesktopWidget *neonexusDesktopWidget() {
+    static QDesktopWidget s_desktop;
+    return &s_desktop;
+}
+
+#endif

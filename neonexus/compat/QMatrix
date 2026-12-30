@@ -1,0 +1,30 @@
+#ifndef NEONEXUS_COMPAT_QMATRIX_H
+#define NEONEXUS_COMPAT_QMATRIX_H
+
+#include <QTransform>
+
+// Qt 6 compatibility wrapper for legacy QMatrix -> QTransform
+class QMatrix : public QTransform {
+public:
+    using QTransform::QTransform;
+    QMatrix() : QTransform() {}
+    QMatrix(const QTransform &t) : QTransform(t) {}
+    QMatrix(qreal m11, qreal m12, qreal m21, qreal m22, qreal dx, qreal dy)
+        : QTransform(m11, m12, m21, m22, dx, dy) {}
+
+    void setMatrix(qreal m11, qreal m12, qreal m21, qreal m22, qreal dx, qreal dy) {
+        QTransform::setMatrix(m11, m12, 0.0, m21, m22, 0.0, dx, dy, 1.0);
+    }
+
+    qreal det() const { return determinant(); }
+    bool isInvertible() const { return QTransform::isInvertible(); }
+    QMatrix inverted(bool *invertible = nullptr) const { return QMatrix(QTransform::inverted(invertible)); }
+    QMatrix &translate(qreal dx, qreal dy) { QTransform::translate(dx, dy); return *this; }
+    QMatrix &scale(qreal sx, qreal sy) { QTransform::scale(sx, sy); return *this; }
+    QMatrix &shear(qreal sh, qreal sv) { QTransform::shear(sh, sv); return *this; }
+    QMatrix &rotate(qreal a) { QTransform::rotate(a); return *this; }
+    QMatrix operator*(const QMatrix &o) const { return QMatrix(QTransform::operator*(o)); }
+    QMatrix &operator*=(const QMatrix &o) { QTransform::operator*=(o); return *this; }
+};
+
+#endif

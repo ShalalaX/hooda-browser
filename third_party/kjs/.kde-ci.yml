@@ -1,0 +1,9 @@
+Dependencies:
+- 'on': ['Linux', 'FreeBSD', 'Windows', 'macOS']
+  'require':
+    'frameworks/extra-cmake-modules': '@same'
+    'frameworks/kdoctools' : '@same'
+
+Options:
+  test-before-installing: True
+  cmake-options: '-DKJS_FORCE_DISABLE_PCRE=true'

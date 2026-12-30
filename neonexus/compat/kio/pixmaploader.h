@@ -1,0 +1,4 @@
+#ifndef NEONEXUS_COMPAT_KIO_PIXMAPLOADER_H
+#define NEONEXUS_COMPAT_KIO_PIXMAPLOADER_H
+#include "global.h"
+#endif

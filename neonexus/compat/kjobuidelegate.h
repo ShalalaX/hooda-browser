@@ -1,0 +1,4 @@
+#ifndef NEONEXUS_COMPAT_KJOBUIDELEGATE_H
+#define NEONEXUS_COMPAT_KJOBUIDELEGATE_H
+#include "kjob.h"
+#endif
