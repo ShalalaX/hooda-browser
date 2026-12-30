@@ -27,6 +27,7 @@
 #include "css_ruleimpl.h"
 #include "css_stylesheetimpl.h"
 #include "css/csshelper.h"
+#include "css/css_calc.h"
 #include "cssparser.h"
 #include "cssproperties.h"
 #include "cssvalues.h"
@@ -180,6 +181,21 @@ CSSValueImpl *CSSStyleDeclarationImpl::getPropertyCSSValue(const DOMString &prop
 
 DOMString CSSStyleDeclarationImpl::getPropertyValue(const DOMString &propertyName) const
 {
+    QString qname = propertyName.string();
+    if (qname.startsWith(QLatin1String("--"))) {
+        if (m_lstValues) {
+            for (int i = m_lstValues->size() - 1; i >= 0; --i) {
+                CSSProperty *prop = m_lstValues->at(i);
+                if (prop->m_id == CSS_PROP__NEONEXUS_CUSTOM_PROP && prop->value() && prop->value()->isCustomPropertyValue()) {
+                    auto *cv = static_cast<CSSCustomPropertyValueImpl *>(prop->value());
+                    if (cv->name() == qname) {
+                        return DOMString(cv->rawValue());
+                    }
+                }
+            }
+        }
+        return DOMString();
+    }
     int propID = propertyID(propertyName);
     if (!propID) {
         return DOMString();
@@ -189,6 +205,10 @@ DOMString CSSStyleDeclarationImpl::getPropertyValue(const DOMString &propertyNam
 
 DOMString CSSStyleDeclarationImpl::getPropertyPriority(const DOMString &propertyName) const
 {
+    QString qname = propertyName.string();
+    if (qname.startsWith(QLatin1String("--"))) {
+        return getCustomPropertyPriority(qname) ? "important" : "";
+    }
     int propID = propertyID(propertyName);
     if (!propID) {
         return DOMString();
@@ -198,16 +218,45 @@ DOMString CSSStyleDeclarationImpl::getPropertyPriority(const DOMString &property
 
 void CSSStyleDeclarationImpl::setProperty(const DOMString &propertyName, const DOMString &value, const DOMString &priority)
 {
+    QString qname = propertyName.string();
+    bool important = priority.string().indexOf("important", 0, Qt::CaseInsensitive) != -1;
+    if (qname.startsWith(QLatin1String("--"))) {
+        if (!m_lstValues) {
+            m_lstValues = new QList<CSSProperty *>;
+        }
+        if (value.isEmpty()) {
+            if (removeCustomProperty(qname)) {
+                setChanged();
+            }
+            return;
+        }
+        removeCustomProperty(qname);
+        CSSProperty *prop = new CSSProperty;
+        prop->m_id = CSS_PROP__NEONEXUS_CUSTOM_PROP;
+        prop->m_important = important;
+        prop->m_implicit = false;
+        prop->setValue(new CSSCustomPropertyValueImpl(qname, value.string().trimmed()));
+        m_lstValues->append(prop);
+        setChanged();
+        return;
+    }
     int propID = propertyID(propertyName);
     if (!propID) { // set exception?
         return;
     }
-    bool important = priority.string().indexOf("important", 0, Qt::CaseInsensitive) != -1;
     setProperty(propID, value, important);
 }
 
 DOMString CSSStyleDeclarationImpl::removeProperty(const DOMString &propertyName)
 {
+    QString qname = propertyName.string();
+    if (qname.startsWith(QLatin1String("--"))) {
+        DOMString old;
+        if (removeCustomProperty(qname, &old)) {
+            setChanged();
+        }
+        return old;
+    }
     int propID = propertyID(propertyName);
     if (!propID) {
         return DOMString();
@@ -215,6 +264,48 @@ DOMString CSSStyleDeclarationImpl::removeProperty(const DOMString &propertyName)
     DOMString old;
     removeProperty(propID, &old);
     return old;
+}
+
+bool CSSStyleDeclarationImpl::removeCustomProperty(const QString &name, DOM::DOMString *old)
+{
+    if (!m_lstValues) {
+        return false;
+    }
+    bool removed = false;
+    QMutableListIterator<CSSProperty *> it(*m_lstValues);
+    it.toBack();
+    while (it.hasPrevious()) {
+        CSSProperty *cur = it.previous();
+        if (cur->m_id == CSS_PROP__NEONEXUS_CUSTOM_PROP && cur->value() && cur->value()->isCustomPropertyValue()) {
+            auto *cv = static_cast<CSSCustomPropertyValueImpl *>(cur->value());
+            if (cv->name() == name) {
+                if (old && old->isNull()) {
+                    *old = DOMString(cv->rawValue());
+                }
+                delete cur;
+                it.remove();
+                removed = true;
+            }
+        }
+    }
+    return removed;
+}
+
+bool CSSStyleDeclarationImpl::getCustomPropertyPriority(const QString &name) const
+{
+    if (!m_lstValues) {
+        return false;
+    }
+    for (int i = m_lstValues->size() - 1; i >= 0; --i) {
+        CSSProperty *cur = m_lstValues->at(i);
+        if (cur->m_id == CSS_PROP__NEONEXUS_CUSTOM_PROP && cur->value() && cur->value()->isCustomPropertyValue()) {
+            auto *cv = static_cast<CSSCustomPropertyValueImpl *>(cur->value());
+            if (cv->name() == name) {
+                return cur->m_important;
+            }
+        }
+    }
+    return false;
 }
 
 DOMString CSSStyleDeclarationImpl::getPropertyValue(int propertyID) const
@@ -1204,6 +1295,15 @@ int CSSPrimitiveValueImpl::computeLength(khtml::RenderStyle *style, khtml::Rende
 
 double CSSPrimitiveValueImpl::computeLengthFloat(khtml::RenderStyle *style, khtml::RenderStyle *rootStyle, int logicalDpiY)
 {
+    if (isCalcValue()) {
+        CalcEvalContext ctx;
+        ctx.style = style;
+        ctx.rootStyle = rootStyle;
+        ctx.logicalDpiY = logicalDpiY;
+        CalcResult r = evaluateCalcExpression(static_cast<const CSSCalcValueImpl *>(this)->expression(), ctx);
+        return r.valid ? r.pixels : 0.0;
+    }
+
     unsigned short type = primitiveType();
 
     double dpiY = 72.; // fallback
@@ -1817,6 +1917,11 @@ DOMString CounterActImpl::cssText() const
 
 DOMString CSSProperty::cssText() const
 {
+    if (m_id == CSS_PROP__NEONEXUS_CUSTOM_PROP && m_value && m_value->isCustomPropertyValue()) {
+        auto *cv = static_cast<const CSSCustomPropertyValueImpl *>(m_value);
+        return DOMString(cv->name()) + DOMString(": ") + DOMString(cv->rawValue())
+               + (m_important ? DOMString(" !important") : DOMString()) + DOMString("; ");
+    }
     return getPropertyName(m_id) + DOMString(": ") + m_value->cssText() + (m_important ? DOMString(" !important") : DOMString()) + DOMString("; ");
 }
 

@@ -30,7 +30,7 @@ public:
     KHTMLPart *createTab(const QUrl &url = QUrl());
     KHTMLPart *currentPart() const;
     void navigateTo(const QString &urlOrQuery);
-    void openSettingsTab();
+    void openSettingsTab(int sectionIndex = -1);
 
 private Q_SLOTS:
     void onAddressEntered();
@@ -47,6 +47,7 @@ private Q_SLOTS:
     void onConsoleCommand();
     void applySettingsToTabs();
     void rebuildBookmarksBar();
+    void rebuildExtensionsBar();
 
 private:
     struct TabEntry {
@@ -67,8 +68,10 @@ private:
     void updateUrlPlaceholder();
     void updateSecurityAndBookmarkBadges(const QUrl &url);
     void appendConsoleLine(const QString &level, const QString &text);
+    void openExtensionPopup(const QString &extId, QWidget *anchor);
 
     QWidget *m_navBar = nullptr;
+    QWidget *m_extensionsBar = nullptr;
     QWidget *m_bookmarksBar = nullptr;
     QTabWidget *m_tabs = nullptr;
 

@@ -1116,7 +1116,12 @@ declaration:
 property:
     IDENT maybe_space {
         QString str = qString($1);
-        $$ = getPropertyID(str.toLower().toLatin1(), str.length());
+        if (str.startsWith(QLatin1String("--"))) {
+            static_cast<CSSParser *>(parser)->m_currentCustomPropName = str;
+            $$ = CSS_PROP__NEONEXUS_CUSTOM_PROP;
+        } else {
+            $$ = getPropertyID(str.toLower().toLatin1(), str.length());
+        }
     }
   ;
 

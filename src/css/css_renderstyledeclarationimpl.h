@@ -47,6 +47,7 @@ public:
 
     DOM::CSSValueImpl *getPropertyCSSValue(int propertyID) const override;
     DOM::DOMString getPropertyValue(int propertyID) const override;
+    DOM::DOMString getPropertyValue(const DOM::DOMString &propertyName) const override;
     bool getPropertyPriority(int propertyID) const override;
     unsigned long length() const override;
 

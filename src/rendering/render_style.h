@@ -38,6 +38,7 @@
 #include <QColor>
 #include <QFont>
 #include <QFontMetrics>
+#include <QHash>
 #include <QPalette>
 #include <QApplication>
 
@@ -414,6 +415,37 @@ enum EBackgroundAttachment {
     BGASCROLL, BGAFIXED, BGALOCAL
 };
 
+enum EGradientType {
+    GRAD_NONE = 0,
+    GRAD_LINEAR = 1,
+    GRAD_RADIAL = 2
+};
+
+struct GradientStop {
+    QColor color;
+    double position = -1.0; // 0.0..1.0 or -1 for auto-distributed
+
+    bool operator==(const GradientStop &o) const
+    {
+        return color == o.color && position == o.position;
+    }
+};
+
+struct CSSGradientData {
+    EGradientType type = GRAD_NONE;
+    double angleDeg = 180.0; // CSS default: top-to-bottom (180deg)
+    QVector<GradientStop> stops;
+
+    bool isValid() const
+    {
+        return type != GRAD_NONE && stops.size() >= 2;
+    }
+    bool operator==(const CSSGradientData &o) const
+    {
+        return type == o.type && angleDeg == o.angleDeg && stops == o.stops;
+    }
+};
+
 struct BGSize {
     BGSize() : type(BGSLENGTH), width(Length()), height(Length()) {}
     // Use to set BGSCONTAIN|BGSCOVER
@@ -470,6 +502,22 @@ public:
     BGSize backgroundSize() const
     {
         return m_backgroundSize;
+    }
+    const CSSGradientData &backgroundGradient() const
+    {
+        return m_gradient;
+    }
+    bool hasGradient() const
+    {
+        if (m_gradient.isValid()) {
+            return true;
+        }
+        return m_next ? m_next->hasGradient() : false;
+    }
+    void setBackgroundGradient(const CSSGradientData &g)
+    {
+        m_gradient = g;
+        m_imageSet = true;
     }
 
     BackgroundLayer *next() const
@@ -643,6 +691,7 @@ public:
     KDE_BF_ENUM(EBackgroundRepeat) m_bgRepeat : 2;
 
     BGSize m_backgroundSize;
+    CSSGradientData m_gradient;
 
     bool m_imageSet : 1;
     bool m_attachmentSet : 1;
@@ -838,6 +887,186 @@ struct ShadowData {
     ShadowData *next;
 };
 
+// CSS Flexible Box Layout Properties
+enum EFlexDirection {
+    FLEX_ROW, FLEX_ROW_REVERSE, FLEX_COLUMN, FLEX_COLUMN_REVERSE
+};
+
+enum EFlexWrap {
+    FLEX_NOWRAP, FLEX_WRAP, FLEX_WRAP_REVERSE
+};
+
+enum EJustifyContent {
+    JC_FLEX_START, JC_FLEX_END, JC_CENTER, JC_SPACE_BETWEEN, JC_SPACE_AROUND, JC_SPACE_EVENLY
+};
+
+enum EAlignItems {
+    AI_STRETCH, AI_FLEX_START, AI_FLEX_END, AI_CENTER, AI_BASELINE, AI_AUTO
+};
+
+enum EAlignContent {
+    AC_STRETCH, AC_FLEX_START, AC_FLEX_END, AC_CENTER, AC_SPACE_BETWEEN, AC_SPACE_AROUND, AC_SPACE_EVENLY
+};
+
+class StyleFlexibleBoxData : public Shared<StyleFlexibleBoxData>
+{
+public:
+    StyleFlexibleBoxData();
+    StyleFlexibleBoxData(const StyleFlexibleBoxData &o);
+
+    bool operator==(const StyleFlexibleBoxData &o) const;
+    bool operator!=(const StyleFlexibleBoxData &o) const
+    {
+        return !(*this == o);
+    }
+
+    float flexGrow;
+    float flexShrink;
+    Length flexBasis;
+    int order;
+    Length rowGap;
+    Length columnGap;
+    KDE_BF_ENUM(EFlexDirection) flexDirection : 2;
+    KDE_BF_ENUM(EFlexWrap) flexWrap : 2;
+    KDE_BF_ENUM(EJustifyContent) justifyContent : 3;
+    KDE_BF_ENUM(EAlignItems) alignItems : 3;
+    KDE_BF_ENUM(EAlignItems) alignSelf : 3;
+    KDE_BF_ENUM(EAlignContent) alignContent : 3;
+};
+
+// Inherited CSS Custom Properties (--var: value)
+class StyleCustomPropertiesData : public Shared<StyleCustomPropertiesData>
+{
+public:
+    StyleCustomPropertiesData() : Shared<StyleCustomPropertiesData>() {}
+    StyleCustomPropertiesData(const StyleCustomPropertiesData &o)
+        : Shared<StyleCustomPropertiesData>(), values(o.values) {}
+
+    bool operator==(const StyleCustomPropertiesData &o) const
+    {
+        return values == o.values;
+    }
+    bool operator!=(const StyleCustomPropertiesData &o) const
+    {
+        return values != o.values;
+    }
+
+    QHash<QString, QString> values;
+};
+
+// CSS Grid Layout Properties
+enum EGridAutoFlow {
+    GAF_ROW, GAF_COLUMN, GAF_ROW_DENSE, GAF_COLUMN_DENSE
+};
+
+struct GridTrackSize {
+    enum Kind { Auto = 0, LengthTrack, Fr, MinMax };
+    Kind kind = Auto;
+    Length length;        // for LengthTrack (Fixed / Percent / Calculated)
+    double fr = 0.0;      // for Fr
+    Length minLen;        // for MinMax min
+    Length maxLen;        // for MinMax max (when maxFr <= 0)
+    double maxFr = 0.0;   // for MinMax max (when > 0, e.g. minmax(200px, 1fr))
+
+    bool operator==(const GridTrackSize &o) const
+    {
+        return kind == o.kind && length == o.length && fr == o.fr &&
+               minLen == o.minLen && maxLen == o.maxLen && maxFr == o.maxFr;
+    }
+};
+
+class StyleGridData : public Shared<StyleGridData>
+{
+public:
+    StyleGridData();
+    StyleGridData(const StyleGridData &o);
+
+    bool operator==(const StyleGridData &o) const;
+    bool operator!=(const StyleGridData &o) const
+    {
+        return !(*this == o);
+    }
+
+    QVector<GridTrackSize> templateColumns;
+    QVector<GridTrackSize> templateRows;
+    bool autoRepeatColumns = false;
+    bool autoFitColumns = false;
+    GridTrackSize autoRepeatColumnTrack;
+
+    GridTrackSize autoColumns;
+    GridTrackSize autoRows;
+    EGridAutoFlow autoFlow = GAF_ROW;
+
+    // Grid item placement (0 = auto; >0 = 1-based line; <0 = line from end)
+    int colStart = 0;
+    int colEnd = 0;
+    int colSpan = 0;
+    int rowStart = 0;
+    int rowEnd = 0;
+    int rowSpan = 0;
+
+    EAlignItems justifyItems = AI_STRETCH;
+    EAlignItems justifySelf = AI_AUTO;
+};
+
+// Modern Visual Properties (box-shadow, object-fit, transform)
+enum EObjectFit {
+    OF_FILL = 0, OF_CONTAIN, OF_COVER, OF_NONE, OF_SCALE_DOWN
+};
+
+struct BoxShadowData {
+    int x = 0;
+    int y = 0;
+    int blur = 0;
+    int spread = 0;
+    QColor color;
+    bool inset = false;
+    BoxShadowData *next = nullptr;
+
+    BoxShadowData(int _x, int _y, int _blur, int _spread, const QColor &_color, bool _inset)
+        : x(_x), y(_y), blur(_blur), spread(_spread), color(_color), inset(_inset), next(nullptr) {}
+    BoxShadowData(const BoxShadowData &o);
+    ~BoxShadowData() { delete next; }
+
+    bool operator==(const BoxShadowData &o) const;
+    bool operator!=(const BoxShadowData &o) const { return !(*this == o); }
+};
+
+struct TransformOp {
+    enum Kind { Translate, Scale, Rotate };
+    Kind kind = Translate;
+    Length tx;
+    Length ty;
+    double sx = 1.0;
+    double sy = 1.0;
+    double angleDeg = 0.0;
+
+    bool operator==(const TransformOp &o) const
+    {
+        return kind == o.kind && tx == o.tx && ty == o.ty &&
+               sx == o.sx && sy == o.sy && angleDeg == o.angleDeg;
+    }
+};
+
+class StyleVisualExtrasData : public Shared<StyleVisualExtrasData>
+{
+public:
+    StyleVisualExtrasData();
+    StyleVisualExtrasData(const StyleVisualExtrasData &o);
+    ~StyleVisualExtrasData();
+
+    bool operator==(const StyleVisualExtrasData &o) const;
+    bool operator!=(const StyleVisualExtrasData &o) const { return !(*this == o); }
+
+    BoxShadowData *boxShadow = nullptr;
+    EObjectFit objectFit = OF_FILL;
+    Length objectPosX;
+    Length objectPosY;
+    QVector<TransformOp> transforms;
+    Length transformOriginX;
+    Length transformOriginY;
+};
+
 // This struct is for rarely used non-inherited CSS3 properties.  By grouping them together,
 // we save space, and only allocate this object when someone actually uses
 // a non-inherited CSS3 property.
@@ -855,9 +1084,9 @@ public:
     }
 
     float opacity;         // Whether or not we're transparent.
-#ifdef APPLE_CHANGES    // ### we don't have those (yet)
     DataRef<StyleFlexibleBoxData> flexibleBox; // Flexible box properties
-#endif
+    DataRef<StyleGridData> grid;               // CSS Grid properties
+    DataRef<StyleVisualExtrasData> visualExtras; // box-shadow, object-fit, transform
     DataRef<StyleMarqueeData> marquee; // Marquee properties
     DataRef<BorderRadiusData> borderRadius;
 };
@@ -880,6 +1109,7 @@ public:
     bool shadowDataEquivalent(const StyleCSS3InheritedData &o) const;
 
     ShadowData *textShadow;  // Our text shadow information for shadowed text drawing.
+    DataRef<StyleCustomPropertiesData> customProperties;
 #ifdef APPLE_CHANGES
     EUserModify userModify : 2; // Flag used for editing state
     bool textSizeAdjust : 1;    // An Apple extension.  Not really CSS3 but not worth making a new struct over.
@@ -1017,7 +1247,7 @@ enum EDisplay {
     COMPACT, INLINE_BLOCK, TABLE, INLINE_TABLE,
     TABLE_ROW_GROUP, TABLE_HEADER_GROUP, TABLE_FOOTER_GROUP, TABLE_ROW,
     TABLE_COLUMN_GROUP, TABLE_COLUMN, TABLE_CELL,
-    TABLE_CAPTION, NONE
+    TABLE_CAPTION, FLEX, INLINE_FLEX, GRID, INLINE_GRID, NONE
 };
 
 class RenderStyle : public Shared<RenderStyle>
@@ -1253,7 +1483,7 @@ public:
         if (backgroundColor().isValid() && backgroundColor().alpha() > 0) {
             return true;
         } else {
-            return background->m_background.hasImage();
+            return background->m_background.hasImage() || background->m_background.hasGradient();
         }
     }
     bool hasFixedBackgroundImage() const
@@ -1807,6 +2037,121 @@ public:
     {
         return css3NonInheritedData->borderRadius->bottomLeft;
     }
+
+    // CSS Custom Properties
+    bool hasCustomProperty(const QString &name) const
+    {
+        return css3InheritedData->customProperties.get() &&
+               css3InheritedData->customProperties->values.contains(name);
+    }
+    QString customProperty(const QString &name) const
+    {
+        if (!css3InheritedData->customProperties.get()) {
+            return QString();
+        }
+        return css3InheritedData->customProperties->values.value(name);
+    }
+    void setCustomProperty(const QString &name, const QString &value)
+    {
+        if (!css3InheritedData->customProperties.get()) {
+            css3InheritedData.access()->customProperties.init();
+        }
+        css3InheritedData.access()->customProperties.access()->values.insert(name, value);
+    }
+
+    // CSS Flexbox Getters
+    EFlexDirection flexDirection() const
+    {
+        return KDE_CAST_BF_ENUM(EFlexDirection, css3NonInheritedData->flexibleBox->flexDirection);
+    }
+    EFlexWrap flexWrap() const
+    {
+        return KDE_CAST_BF_ENUM(EFlexWrap, css3NonInheritedData->flexibleBox->flexWrap);
+    }
+    EJustifyContent justifyContent() const
+    {
+        return KDE_CAST_BF_ENUM(EJustifyContent, css3NonInheritedData->flexibleBox->justifyContent);
+    }
+    EAlignItems alignItems() const
+    {
+        return KDE_CAST_BF_ENUM(EAlignItems, css3NonInheritedData->flexibleBox->alignItems);
+    }
+    EAlignItems alignSelf() const
+    {
+        return KDE_CAST_BF_ENUM(EAlignItems, css3NonInheritedData->flexibleBox->alignSelf);
+    }
+    EAlignContent alignContent() const
+    {
+        return KDE_CAST_BF_ENUM(EAlignContent, css3NonInheritedData->flexibleBox->alignContent);
+    }
+    float flexGrow() const
+    {
+        return css3NonInheritedData->flexibleBox->flexGrow;
+    }
+    float flexShrink() const
+    {
+        return css3NonInheritedData->flexibleBox->flexShrink;
+    }
+    Length flexBasis() const
+    {
+        return css3NonInheritedData->flexibleBox->flexBasis;
+    }
+    int order() const
+    {
+        return css3NonInheritedData->flexibleBox->order;
+    }
+    Length rowGap() const
+    {
+        return css3NonInheritedData->flexibleBox->rowGap;
+    }
+    Length columnGap() const
+    {
+        return css3NonInheritedData->flexibleBox->columnGap;
+    }
+
+    // CSS Grid Getters
+    const StyleGridData *gridData() const
+    {
+        return css3NonInheritedData->grid.get();
+    }
+    StyleGridData *accessGridData()
+    {
+        return css3NonInheritedData.access()->grid.access();
+    }
+
+    // Modern Visual Getters (box-shadow, object-fit, transform)
+    BoxShadowData *boxShadow() const
+    {
+        return css3NonInheritedData->visualExtras->boxShadow;
+    }
+    EObjectFit objectFit() const
+    {
+        return css3NonInheritedData->visualExtras->objectFit;
+    }
+    Length objectPositionX() const
+    {
+        return css3NonInheritedData->visualExtras->objectPosX;
+    }
+    Length objectPositionY() const
+    {
+        return css3NonInheritedData->visualExtras->objectPosY;
+    }
+    const QVector<TransformOp> &transforms() const
+    {
+        return css3NonInheritedData->visualExtras->transforms;
+    }
+    bool hasTransform() const
+    {
+        return !css3NonInheritedData->visualExtras->transforms.isEmpty();
+    }
+    Length transformOriginX() const
+    {
+        return css3NonInheritedData->visualExtras->transformOriginX;
+    }
+    Length transformOriginY() const
+    {
+        return css3NonInheritedData->visualExtras->transformOriginY;
+    }
     // End CSS3 Getters
 
 // attribute setter methods
@@ -2296,6 +2641,77 @@ public:
         SET_VAR(css3NonInheritedData.access()->borderRadius, bottomLeft, r);
     }
 
+    // CSS Flexbox Setters
+    void setFlexDirection(EFlexDirection d)
+    {
+        SET_VAR(css3NonInheritedData.access()->flexibleBox, flexDirection, d);
+    }
+    void setFlexWrap(EFlexWrap w)
+    {
+        SET_VAR(css3NonInheritedData.access()->flexibleBox, flexWrap, w);
+    }
+    void setJustifyContent(EJustifyContent j)
+    {
+        SET_VAR(css3NonInheritedData.access()->flexibleBox, justifyContent, j);
+    }
+    void setAlignItems(EAlignItems a)
+    {
+        SET_VAR(css3NonInheritedData.access()->flexibleBox, alignItems, a);
+    }
+    void setAlignSelf(EAlignItems a)
+    {
+        SET_VAR(css3NonInheritedData.access()->flexibleBox, alignSelf, a);
+    }
+    void setAlignContent(EAlignContent a)
+    {
+        SET_VAR(css3NonInheritedData.access()->flexibleBox, alignContent, a);
+    }
+    void setFlexGrow(float g)
+    {
+        SET_VAR(css3NonInheritedData.access()->flexibleBox, flexGrow, g);
+    }
+    void setFlexShrink(float s)
+    {
+        SET_VAR(css3NonInheritedData.access()->flexibleBox, flexShrink, s);
+    }
+    void setFlexBasis(const Length &b)
+    {
+        SET_VAR(css3NonInheritedData.access()->flexibleBox, flexBasis, b);
+    }
+    void setOrder(int o)
+    {
+        SET_VAR(css3NonInheritedData.access()->flexibleBox, order, o);
+    }
+    void setRowGap(const Length &g)
+    {
+        SET_VAR(css3NonInheritedData.access()->flexibleBox, rowGap, g);
+    }
+    void setColumnGap(const Length &g)
+    {
+        SET_VAR(css3NonInheritedData.access()->flexibleBox, columnGap, g);
+    }
+
+    // Modern Visual Setters
+    void setBoxShadow(BoxShadowData *val, bool add = false);
+    void setObjectFit(EObjectFit f)
+    {
+        SET_VAR(css3NonInheritedData.access()->visualExtras, objectFit, f);
+    }
+    void setObjectPosition(const Length &x, const Length &y)
+    {
+        SET_VAR(css3NonInheritedData.access()->visualExtras, objectPosX, x);
+        SET_VAR(css3NonInheritedData.access()->visualExtras, objectPosY, y);
+    }
+    void setTransforms(const QVector<TransformOp> &ops)
+    {
+        SET_VAR(css3NonInheritedData.access()->visualExtras, transforms, ops);
+    }
+    void setTransformOrigin(const Length &x, const Length &y)
+    {
+        SET_VAR(css3NonInheritedData.access()->visualExtras, transformOriginX, x);
+        SET_VAR(css3NonInheritedData.access()->visualExtras, transformOriginY, y);
+    }
+
     // End CSS3 Setters
 
     QPalette palette() const
@@ -2348,9 +2764,17 @@ public:
     enum Diff { Equal, NonVisible = Equal, Visible, Position, Layout, CbLayout };
     Diff diff(const RenderStyle *other) const;
 
+    bool isDisplayFlexibleBox() const
+    {
+        return display() == FLEX || display() == INLINE_FLEX;
+    }
+    bool isDisplayGrid() const
+    {
+        return display() == GRID || display() == INLINE_GRID;
+    }
     bool isDisplayReplacedType()
     {
-        return display() == INLINE_BLOCK ||/* display() == INLINE_BOX ||*/ display() == INLINE_TABLE;
+        return display() == INLINE_BLOCK || display() == INLINE_FLEX || display() == INLINE_GRID || display() == INLINE_TABLE;
     }
     bool isDisplayInlineType()
     {
@@ -2359,7 +2783,7 @@ public:
     bool isOriginalDisplayInlineType()
     {
         return originalDisplay() == INLINE || originalDisplay() == INLINE_BLOCK ||
-               /*originalDisplay() == INLINE_BOX ||*/ originalDisplay() == INLINE_TABLE;
+               originalDisplay() == INLINE_FLEX || originalDisplay() == INLINE_GRID || originalDisplay() == INLINE_TABLE;
     }
 
     bool inheritedNoninherited() const
@@ -2619,6 +3043,50 @@ public:
     static bool initialTextOverflow()
     {
         return false;
+    }
+    static EFlexDirection initialFlexDirection()
+    {
+        return FLEX_ROW;
+    }
+    static EFlexWrap initialFlexWrap()
+    {
+        return FLEX_NOWRAP;
+    }
+    static EJustifyContent initialJustifyContent()
+    {
+        return JC_FLEX_START;
+    }
+    static EAlignItems initialAlignItems()
+    {
+        return AI_STRETCH;
+    }
+    static EAlignItems initialAlignSelf()
+    {
+        return AI_AUTO;
+    }
+    static EAlignContent initialAlignContent()
+    {
+        return AC_STRETCH;
+    }
+    static float initialFlexGrow()
+    {
+        return 0.0f;
+    }
+    static float initialFlexShrink()
+    {
+        return 1.0f;
+    }
+    static Length initialFlexBasis()
+    {
+        return Length(Auto);
+    }
+    static int initialOrder()
+    {
+        return 0;
+    }
+    static Length initialGap()
+    {
+        return Length(0, Fixed);
     }
 
     // SVG

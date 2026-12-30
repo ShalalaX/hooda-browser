@@ -108,6 +108,7 @@ set_source_files_properties(
 # Compat implementation sources (pure Qt 6 replacements for KF5)
 set(NEONEXUS_COMPAT_SRCS
     neonexus/compat/kio_qt6.cpp
+    neonexus/extensions/ExtensionManager.cpp
     neonexus/compat/khtml_debug.cpp
     neonexus/compat/neonexus_stubs.cpp
     neonexus/js/NexusJSRuntime.cpp
@@ -257,6 +258,9 @@ set(NEONEXUS_CSS_SRCS
     src/css/parser.cpp
     src/css/css_renderstyledeclarationimpl.cpp
     src/css/css_mediaquery.cpp
+    src/css/css_calc.cpp
+    src/css/css_compat_translator.cpp
+    src/css/css_modern_values.cpp
     src/css/css_svgcssparser.cpp
     src/css/SVGCSSStyleSelector.cpp
     src/css/css_webfont.cpp
@@ -426,6 +430,8 @@ set(NEONEXUS_RENDER_SRCS
     src/rendering/bidi.cpp
     src/rendering/break_lines.cpp
     src/rendering/render_block.cpp
+    src/rendering/render_flex.cpp
+    src/rendering/render_grid.cpp
     src/rendering/render_inline.cpp
     src/rendering/render_style.cpp
     src/rendering/render_object.cpp
@@ -567,6 +573,7 @@ target_include_directories(neonexus_engine
     PUBLIC
         "${CMAKE_CURRENT_SOURCE_DIR}/neonexus/compat"
         "${CMAKE_CURRENT_SOURCE_DIR}/neonexus/js"
+        "${CMAKE_CURRENT_SOURCE_DIR}/neonexus/extensions"
         "${CMAKE_CURRENT_BINARY_DIR}"
         "${KHTML_BIN}"
         "${KHTML_SRC}"

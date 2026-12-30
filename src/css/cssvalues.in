@@ -259,6 +259,10 @@ table-column-group
 table-column
 table-cell
 table-caption
+flex
+inline-flex
+grid
+inline-grid
 #none
 #
 # CSS_PROP_CURSOR:
@@ -426,6 +430,27 @@ padding-box
 #
 contain
 cover
+#
+# Flexbox values
+#
+row
+row-reverse
+column
+column-reverse
+wrap
+wrap-reverse
+flex-start
+flex-end
+space-between
+space-around
+space-evenly
+stretch
+content
+scale-down
+dense
+span
+min-content
+max-content
 
 #
 # Not supported:

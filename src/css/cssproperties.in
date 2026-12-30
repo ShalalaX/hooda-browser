@@ -153,6 +153,43 @@ scrollbar-arrow-color
 # khtml internals
 -khtml-flow-mode
 -khtml-user-input
+# Neo Nexus CSS Custom Properties & Modern Layout (Flexbox / Gap)
+-neonexus-custom-prop
+flex
+flex-direction
+flex-wrap
+flex-flow
+flex-grow
+flex-shrink
+flex-basis
+justify-content
+align-items
+align-self
+align-content
+order
+gap
+row-gap
+column-gap
+grid-template-columns
+grid-template-rows
+grid-auto-columns
+grid-auto-rows
+grid-auto-flow
+grid-column
+grid-column-start
+grid-column-end
+grid-row
+grid-row-start
+grid-row-end
+justify-items
+justify-self
+place-items
+place-content
+box-shadow
+object-fit
+object-position
+transform
+transform-origin
 #
 # SVG (1.1)
 #

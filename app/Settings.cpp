@@ -67,7 +67,7 @@ void BrowserSettings::load() {
             { QStringLiteral("Wikipedia"),   QStringLiteral("https://en.wikipedia.org") },
             { QStringLiteral("Hacker News"), QStringLiteral("https://news.ycombinator.com") },
             { QStringLiteral("Bing"),        QStringLiteral("https://www.bing.com") },
-            { QStringLiteral("Neo Nexus GitHub"), QStringLiteral("https://github.com/ShalalaX/neo-nexus") }
+            { QStringLiteral("Hooda GitHub"), QStringLiteral("https://github.com/ShalalaX/neo-nexus") }
         };
     }
 
@@ -109,12 +109,12 @@ static QUrl resolveModeUrl(BrowserSettings::PageMode mode, const QString &custom
         return QUrl(QStringLiteral("about:blank"));
     case BrowserSettings::PageMode::Custom: {
         QString c = custom.trimmed();
-        if (c.isEmpty()) return QUrl(QStringLiteral("about:neonexus"));
+        if (c.isEmpty()) return QUrl(QStringLiteral("about:hooda"));
         return QUrl::fromUserInput(c);
     }
     case BrowserSettings::PageMode::Welcome:
     default:
-        return QUrl(QStringLiteral("about:neonexus"));
+        return QUrl(QStringLiteral("about:hooda"));
     }
 }
 
@@ -168,7 +168,10 @@ QUrl BrowserSettings::resolveAddressInput(const QString &rawInput) const {
         static const QRegularExpression hostRe(
             QStringLiteral("^(localhost(:\\d+)?(/.*)?|\\d{1,3}(\\.\\d{1,3}){3}(:\\d+)?(/.*)?|([a-zA-Z0-9-]+\\.)+[a-zA-Z]{2,}(:\\d+)?(/.*)?)$"));
         if (hostRe.match(input).hasMatch()) {
-            return QUrl::fromUserInput(input);
+            // Default public domains to HTTPS; keep localhost / raw IPs on HTTP
+            const bool isLocal = input.startsWith(QLatin1String("localhost"), Qt::CaseInsensitive) ||
+                                 (input[0].isDigit());
+            return QUrl((isLocal ? QStringLiteral("http://") : QStringLiteral("https://")) + input);
         }
     }
 

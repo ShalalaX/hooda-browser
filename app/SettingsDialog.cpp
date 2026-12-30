@@ -17,7 +17,7 @@
 namespace NeoNexus {
 
 SettingsDialog::SettingsDialog(QWidget *parent) : QDialog(parent) {
-    setWindowTitle(QStringLiteral("Neo Nexus Settings"));
+    setWindowTitle(QStringLiteral("Hooda Settings"));
     resize(520, 400);
 
     auto &cfg = BrowserSettings::instance();
@@ -33,7 +33,7 @@ SettingsDialog::SettingsDialog(QWidget *parent) : QDialog(parent) {
     auto *homeBox = new QGroupBox(QStringLiteral("Home Page & Startup"), generalPage);
     auto *homeForm = new QFormLayout(homeBox);
     m_homeMode = new QComboBox(homeBox);
-    m_homeMode->addItem(QStringLiteral("Neo Nexus Welcome Page"), static_cast<int>(BrowserSettings::PageMode::Welcome));
+    m_homeMode->addItem(QStringLiteral("Hooda Dashboard"), static_cast<int>(BrowserSettings::PageMode::Welcome));
     m_homeMode->addItem(QStringLiteral("Blank Page"), static_cast<int>(BrowserSettings::PageMode::Blank));
     m_homeMode->addItem(QStringLiteral("Custom URL"), static_cast<int>(BrowserSettings::PageMode::Custom));
     m_homeMode->setCurrentIndex(static_cast<int>(cfg.homePageMode()));
@@ -46,7 +46,7 @@ SettingsDialog::SettingsDialog(QWidget *parent) : QDialog(parent) {
     auto *tabBox = new QGroupBox(QStringLiteral("New Tabs"), generalPage);
     auto *tabForm = new QFormLayout(tabBox);
     m_newTabMode = new QComboBox(tabBox);
-    m_newTabMode->addItem(QStringLiteral("Neo Nexus Welcome Page"), static_cast<int>(BrowserSettings::PageMode::Welcome));
+    m_newTabMode->addItem(QStringLiteral("Hooda Dashboard"), static_cast<int>(BrowserSettings::PageMode::Welcome));
     m_newTabMode->addItem(QStringLiteral("Blank Page"), static_cast<int>(BrowserSettings::PageMode::Blank));
     m_newTabMode->addItem(QStringLiteral("Custom URL"), static_cast<int>(BrowserSettings::PageMode::Custom));
     m_newTabMode->setCurrentIndex(static_cast<int>(cfg.newTabMode()));
@@ -111,7 +111,7 @@ SettingsDialog::SettingsDialog(QWidget *parent) : QDialog(parent) {
     auto *clearCookiesBtn = new QPushButton(QStringLiteral("Clear All Cookies"), privBox);
     connect(clearCookiesBtn, &QPushButton::clicked, this, [this]() {
         BrowserSettings::instance().clearCookies();
-        QMessageBox::information(this, QStringLiteral("Neo Nexus"), QStringLiteral("All session cookies have been cleared."));
+        QMessageBox::information(this, QStringLiteral("Hooda"), QStringLiteral("All session cookies have been cleared."));
     });
     privLay->addWidget(clearCookiesBtn, 0, Qt::AlignLeft);
     contentLay->addWidget(privBox);

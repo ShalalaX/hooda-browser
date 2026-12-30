@@ -163,7 +163,7 @@ public:
     void updateFirstLetter();
 
     void layout() override;
-    void layoutBlock(bool relayoutChildren);
+    virtual void layoutBlock(bool relayoutChildren);
     void layoutBlockChildren(bool relayoutChildren);
     void layoutInlineChildren(bool relayoutChildren, int breakBeforeLine = 0);
 

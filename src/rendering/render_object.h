@@ -375,6 +375,14 @@ public:
     {
         return false;
     }
+    virtual bool isRenderFlex() const
+    {
+        return false;
+    }
+    virtual bool isRenderGrid() const
+    {
+        return false;
+    }
     virtual bool isInlineBlockOrInlineTable() const
     {
         return false;

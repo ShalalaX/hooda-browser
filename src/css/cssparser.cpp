@@ -36,6 +36,8 @@
 #include "css_ruleimpl.h"
 #include "css_stylesheetimpl.h"
 #include "css_mediaquery.h"
+#include "css_calc.h"
+#include "css_compat_translator.h"
 #include "cssproperties.h"
 #include "cssvalues.h"
 
@@ -196,6 +198,37 @@ void CSSParser::setupParser(const char *prefix, const DOMString &string, const c
     yyleng = 0;
     yytext = yy_c_buf_p = data;
     yy_hold_char = *yy_c_buf_p;
+
+    m_syntheticTokens.clear();
+    m_syntheticPos = 0;
+    m_syntheticBufs.clear();
+    m_currentCustomPropName.clear();
+}
+
+ParseString CSSParser::internSyntheticString(const QString &s)
+{
+    QVector<unsigned short> buf(s.size() + 1, 0);
+    for (int i = 0; i < s.size(); ++i) {
+        buf[i] = s.at(i).unicode();
+    }
+    m_syntheticBufs.push_back(std::move(buf));
+    ParseString ps;
+    ps.string = m_syntheticBufs.back().data();
+    ps.length = s.size();
+    return ps;
+}
+
+ParseString CSSParser::internSyntheticSlice(const unsigned short *ptr, int len)
+{
+    QVector<unsigned short> buf(len + 1, 0);
+    if (len > 0) {
+        memcpy(buf.data(), ptr, static_cast<size_t>(len) * sizeof(unsigned short));
+    }
+    m_syntheticBufs.push_back(std::move(buf));
+    ParseString ps;
+    ps.string = m_syntheticBufs.back().data();
+    ps.length = len;
+    return ps;
 }
 
 void CSSParser::parseSheet(CSSStyleSheetImpl *sheet, const DOMString &string)
@@ -203,7 +236,8 @@ void CSSParser::parseSheet(CSSStyleSheetImpl *sheet, const DOMString &string)
     styleElement  = sheet;
     styleDocument = nullptr;
 
-    setupParser("", string, "");
+    QString translated = translateModernCSSSheet(string.string());
+    setupParser("", DOMString(translated), "");
 
 #ifdef CSS_DEBUG
     qCDebug(KHTML_LOG) << ">>>>>>> start parsing style sheet";
@@ -235,12 +269,42 @@ static void addParsedProperties(DOM::CSSStyleDeclarationImpl *declaration, CSSPr
                                 int numProperties)
 {
     for (int i = 0; i < numProperties; i++) {
+        CSSProperty *prop = parsedProperties[i];
+        if (prop->id() == CSS_PROP__NEONEXUS_CUSTOM_PROP && prop->value() && prop->value()->isCustomPropertyValue()) {
+            const QString &cname = static_cast<CSSCustomPropertyValueImpl *>(prop->value())->name();
+            if (!declaration->getCustomPropertyPriority(cname) || prop->isImportant()) {
+                declaration->removeCustomProperty(cname);
+                declaration->values()->append(prop);
+            } else {
+                delete prop;
+            }
+            continue;
+        }
         // Only add properties that have no !important counterpart present
-        if (!declaration->getPropertyPriority(parsedProperties[i]->id()) || parsedProperties[i]->isImportant()) {
-            declaration->removeProperty(parsedProperties[i]->m_id);
-            declaration->values()->append(parsedProperties[i]);
+        if (!declaration->getPropertyPriority(prop->id()) || prop->isImportant()) {
+            declaration->removeProperty(prop->m_id);
+            declaration->values()->append(prop);
+        } else {
+            delete prop;
         }
     }
+}
+
+bool CSSParser::parseValueForStyleSelector(int propId, const DOM::DOMString &string, bool _important, DOM::DocumentImpl *doc)
+{
+    styleElement = nullptr;
+    styleDocument = doc;
+    clearProperties();
+
+    setupParser("@-khtml-value{", string, "} ");
+    id = propId;
+    important = _important;
+    runParser();
+
+    delete rule;
+    rule = nullptr;
+
+    return numParsedProperties > 0;
 }
 
 bool CSSParser::parseValue(DOM::CSSStyleDeclarationImpl *declaration, int _id, const DOM::DOMString &string,
@@ -284,7 +348,8 @@ bool CSSParser::parseDeclaration(DOM::CSSStyleDeclarationImpl *declaration, cons
     styleElement  = declaration->stylesheet();
     styleDocument = nullptr;
 
-    setupParser("@-khtml-decls{", string, "} ");
+    QString translated = translateModernCSSDeclarationList(string.string());
+    setupParser("@-khtml-decls{", DOMString(translated), "} ");
     runParser();
 
     delete rule;
@@ -440,8 +505,144 @@ DOM::DocumentImpl *CSSParser::document() const
     return styleDocument;
 }
 
+bool CSSParser::isCalcToken(const Value *value)
+{
+    if (!value || value->unit != CSSPrimitiveValue::CSS_DIMENSION) {
+        return false;
+    }
+    return isCalcFunctionText(qString(value->string));
+}
+
+bool CSSParser::isVarToken(const Value *value)
+{
+    if (!value) {
+        return false;
+    }
+    if (value->unit == CSSPrimitiveValue::CSS_DIMENSION) {
+        return containsVarFunction(qString(value->string));
+    }
+    if (value->unit == Value::Function && value->function && value->function->args) {
+        ValueList *args = value->function->args;
+        for (int i = 0; i < args->size(); ++i) {
+            if (isVarToken(args->valueAt(i))) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+CSSPrimitiveValueImpl *CSSParser::createLengthOrCalcPrimitive(Value *value)
+{
+    if (isCalcToken(value)) {
+        return new CSSCalcValueImpl(qString(value->string));
+    }
+    return new CSSPrimitiveValueImpl(value->fValue, (CSSPrimitiveValue::UnitTypes)value->unit);
+}
+
+static QString unitSuffixForToken(int unit)
+{
+    switch (unit) {
+    case CSSPrimitiveValue::CSS_PERCENTAGE: return QStringLiteral("%");
+    case CSSPrimitiveValue::CSS_EMS:        return QStringLiteral("em");
+    case CSSPrimitiveValue::CSS_EXS:        return QStringLiteral("ex");
+    case CSSPrimitiveValue::CSS_CHS:        return QStringLiteral("ch");
+    case CSSPrimitiveValue::CSS_REMS:       return QStringLiteral("rem");
+    case CSSPrimitiveValue::CSS_PX:         return QStringLiteral("px");
+    case CSSPrimitiveValue::CSS_CM:         return QStringLiteral("cm");
+    case CSSPrimitiveValue::CSS_MM:         return QStringLiteral("mm");
+    case CSSPrimitiveValue::CSS_IN:         return QStringLiteral("in");
+    case CSSPrimitiveValue::CSS_PT:         return QStringLiteral("pt");
+    case CSSPrimitiveValue::CSS_PC:         return QStringLiteral("pc");
+    case CSSPrimitiveValue::CSS_DEG:        return QStringLiteral("deg");
+    case CSSPrimitiveValue::CSS_RAD:        return QStringLiteral("rad");
+    case CSSPrimitiveValue::CSS_GRAD:       return QStringLiteral("grad");
+    case CSSPrimitiveValue::CSS_MS:         return QStringLiteral("ms");
+    case CSSPrimitiveValue::CSS_S:          return QStringLiteral("s");
+    case CSSPrimitiveValue::CSS_HZ:         return QStringLiteral("Hz");
+    case CSSPrimitiveValue::CSS_KHZ:        return QStringLiteral("kHz");
+    case Value::Q_EMS:                      return QStringLiteral("__qem");
+    default:                                return QString();
+    }
+}
+
+static QString reconstructRawExpr(ValueList *list)
+{
+    if (!list) {
+        return QString();
+    }
+    QString out;
+    for (int i = 0; i < list->size(); ++i) {
+        Value *v = list->valueAt(i);
+        if (!v) {
+            continue;
+        }
+        if (v->unit == Value::Operator) {
+            if (v->iValue == ',') {
+                out.append(QLatin1String(", "));
+            } else if (v->iValue == '/') {
+                out.append(QLatin1String(" / "));
+            } else {
+                out.append(QChar(v->iValue));
+            }
+            continue;
+        }
+        if (!out.isEmpty() && !out.endsWith(QLatin1Char(' ')) && !out.endsWith(QLatin1Char('('))) {
+            out.append(QLatin1Char(' '));
+        }
+        if (v->unit == Value::Function && v->function) {
+            out.append(qString(v->function->name));
+            out.append(reconstructRawExpr(v->function->args));
+            out.append(QLatin1Char(')'));
+        } else if (v->unit == CSSPrimitiveValue::CSS_RGBCOLOR) {
+            out.append(QLatin1Char('#'));
+            out.append(qString(v->string));
+        } else if (v->unit == CSSPrimitiveValue::CSS_STRING) {
+            out.append(QLatin1Char('"'));
+            out.append(qString(v->string));
+            out.append(QLatin1Char('"'));
+        } else if (v->unit == CSSPrimitiveValue::CSS_URI) {
+            out.append(QLatin1String("url(\""));
+            out.append(qString(v->string));
+            out.append(QLatin1String("\")"));
+        } else if (v->unit == CSSPrimitiveValue::CSS_IDENT || v->unit == CSSPrimitiveValue::CSS_DIMENSION) {
+            out.append(qString(v->string));
+        } else if (v->unit == CSSPrimitiveValue::CSS_NUMBER) {
+            if (v->isInt) {
+                out.append(QString::number(static_cast<long long>(v->fValue)));
+            } else {
+                out.append(QString::number(v->fValue));
+            }
+        } else {
+            out.append(QString::number(v->fValue));
+            out.append(unitSuffixForToken(v->unit));
+        }
+    }
+    return out.trimmed();
+}
+
+bool CSSParser::parseVarPendingValue(int propId, bool important)
+{
+    QString raw = reconstructRawExpr(valueList);
+    if (raw.isEmpty()) {
+        return false;
+    }
+    addProperty(propId, new CSSVarPendingValueImpl(raw), important);
+    return true;
+}
+
 bool CSSParser::validUnit(Value *value, int unitflags, bool strict)
 {
+    if (isCalcToken(value)) {
+        bool allowLength = (unitflags & FLength) != 0;
+        bool allowPercent = (unitflags & FPercent) != 0;
+        bool allowNumber = (unitflags & (FNumber | FInteger)) != 0;
+        if (allowLength || allowPercent || allowNumber) {
+            return validateCalcExpression(qString(value->string), allowLength, allowPercent, allowNumber);
+        }
+        return false;
+    }
+
     if (unitflags & FNonNeg && value->fValue < 0) {
         return false;
     }
@@ -496,6 +697,27 @@ bool CSSParser::parseValue(int propId, bool important)
 {
     if (!valueList) {
         return false;
+    }
+
+    if (propId == CSS_PROP__NEONEXUS_CUSTOM_PROP) {
+        Value *v = valueList->current();
+        if (!v || m_currentCustomPropName.isEmpty()) {
+            return false;
+        }
+        QString raw = (v->unit == CSSPrimitiveValue::CSS_STRING) ? qString(v->string) : reconstructRawExpr(valueList);
+        addProperty(CSS_PROP__NEONEXUS_CUSTOM_PROP,
+                    new CSSCustomPropertyValueImpl(m_currentCustomPropName, raw.trimmed()),
+                    important);
+        m_currentCustomPropName.clear();
+        return true;
+    }
+
+    if (!inShorthand()) {
+        for (int i = 0; i < valueList->size(); ++i) {
+            if (isVarToken(valueList->valueAt(i))) {
+                return parseVarPendingValue(propId, important);
+            }
+        }
     }
 
     Value *value = valueList->current();
@@ -697,8 +919,8 @@ bool CSSParser::parseValue(int propId, bool important)
     case CSS_PROP_DISPLAY:
         // inline | block | list-item | run-in | inline-block | -khtml-ruler | table |
         // inline-table | table-row-group | table-header-group | table-footer-group | table-row |
-        // table-column-group | table-column | table-cell | table-caption | none | inherit
-        if ((id >= CSS_VAL_INLINE && id <= CSS_VAL_TABLE_CAPTION) || id == CSS_VAL_NONE) {
+        // table-column-group | table-column | table-cell | table-caption | flex | inline-flex | grid | inline-grid | none | inherit
+        if ((id >= CSS_VAL_INLINE && id <= CSS_VAL_INLINE_GRID) || id == CSS_VAL_NONE) {
             valid_primitive = true;
         }
         break;
@@ -766,8 +988,7 @@ bool CSSParser::parseValue(int propId, bool important)
             return false;
         }
 
-        CSSPrimitiveValueImpl *horiz = new CSSPrimitiveValueImpl(value->fValue,
-                (CSSPrimitiveValue::UnitTypes) value->unit);
+        CSSPrimitiveValueImpl *horiz = createLengthOrCalcPrimitive(value);
         CSSPrimitiveValueImpl *vert;
 
         if (num == 2) {
@@ -776,7 +997,7 @@ bool CSSParser::parseValue(int propId, bool important)
                 delete horiz;
                 return false;
             }
-            vert = new CSSPrimitiveValueImpl(value->fValue, (CSSPrimitiveValue::UnitTypes) value->unit);
+            vert = createLengthOrCalcPrimitive(value);
         } else {
             vert = horiz;
         }
@@ -1285,6 +1506,156 @@ bool CSSParser::parseValue(int propId, bool important)
         }
         break;
 
+    /* Flexbox properties */
+    case CSS_PROP_FLEX_DIRECTION:
+        if (id == CSS_VAL_ROW || id == CSS_VAL_ROW_REVERSE ||
+                id == CSS_VAL_COLUMN || id == CSS_VAL_COLUMN_REVERSE) {
+            valid_primitive = true;
+        }
+        break;
+    case CSS_PROP_FLEX_WRAP:
+        if (id == CSS_VAL_NOWRAP || id == CSS_VAL_WRAP || id == CSS_VAL_WRAP_REVERSE) {
+            valid_primitive = true;
+        }
+        break;
+    case CSS_PROP_FLEX_FLOW:
+        return parseFlexFlowShorthand(important);
+    case CSS_PROP_FLEX_GROW:
+    case CSS_PROP_FLEX_SHRINK:
+        valid_primitive = (!id && validUnit(value, FNumber | FNonNeg, strict));
+        break;
+    case CSS_PROP_FLEX_BASIS:
+        if (id == CSS_VAL_AUTO || id == CSS_VAL_CONTENT) {
+            valid_primitive = true;
+        } else {
+            valid_primitive = (!id && validUnit(value, FLength | FPercent | FNonNeg, strict));
+        }
+        break;
+    case CSS_PROP_FLEX:
+        return parseFlexShorthand(important);
+    case CSS_PROP_JUSTIFY_CONTENT:
+        if (id == CSS_VAL_FLEX_START || id == CSS_VAL_FLEX_END || id == CSS_VAL_CENTER ||
+                id == CSS_VAL_SPACE_BETWEEN || id == CSS_VAL_SPACE_AROUND || id == CSS_VAL_SPACE_EVENLY ||
+                id == CSS_VAL_START || id == CSS_VAL_END || id == CSS_VAL_LEFT || id == CSS_VAL_RIGHT) {
+            valid_primitive = true;
+        }
+        break;
+    case CSS_PROP_ALIGN_ITEMS:
+        if (id == CSS_VAL_STRETCH || id == CSS_VAL_FLEX_START || id == CSS_VAL_FLEX_END ||
+                id == CSS_VAL_CENTER || id == CSS_VAL_BASELINE ||
+                id == CSS_VAL_START || id == CSS_VAL_END) {
+            valid_primitive = true;
+        }
+        break;
+    case CSS_PROP_ALIGN_SELF:
+        if (id == CSS_VAL_AUTO || id == CSS_VAL_STRETCH || id == CSS_VAL_FLEX_START ||
+                id == CSS_VAL_FLEX_END || id == CSS_VAL_CENTER || id == CSS_VAL_BASELINE ||
+                id == CSS_VAL_START || id == CSS_VAL_END) {
+            valid_primitive = true;
+        }
+        break;
+    case CSS_PROP_ALIGN_CONTENT:
+        if (id == CSS_VAL_STRETCH || id == CSS_VAL_FLEX_START || id == CSS_VAL_FLEX_END ||
+                id == CSS_VAL_CENTER || id == CSS_VAL_SPACE_BETWEEN ||
+                id == CSS_VAL_SPACE_AROUND || id == CSS_VAL_SPACE_EVENLY ||
+                id == CSS_VAL_START || id == CSS_VAL_END) {
+            valid_primitive = true;
+        }
+        break;
+    case CSS_PROP_ORDER:
+        valid_primitive = (!id && validUnit(value, FInteger, false));
+        break;
+    case CSS_PROP_ROW_GAP:
+    case CSS_PROP_COLUMN_GAP:
+        if (id == CSS_VAL_NORMAL) {
+            valid_primitive = true;
+        } else {
+            valid_primitive = (!id && validUnit(value, FLength | FPercent | FNonNeg, strict));
+        }
+        break;
+    case CSS_PROP_GAP:
+        return parseGapShorthand(important);
+
+    /* CSS Grid & Modern Visual properties */
+    case CSS_PROP_GRID_TEMPLATE_COLUMNS:
+    case CSS_PROP_GRID_TEMPLATE_ROWS:
+    case CSS_PROP_GRID_AUTO_COLUMNS:
+    case CSS_PROP_GRID_AUTO_ROWS:
+    case CSS_PROP_GRID_AUTO_FLOW:
+    case CSS_PROP_GRID_COLUMN:
+    case CSS_PROP_GRID_COLUMN_START:
+    case CSS_PROP_GRID_COLUMN_END:
+    case CSS_PROP_GRID_ROW:
+    case CSS_PROP_GRID_ROW_START:
+    case CSS_PROP_GRID_ROW_END:
+    case CSS_PROP_BOX_SHADOW:
+    case CSS_PROP_TRANSFORM:
+    case CSS_PROP_TRANSFORM_ORIGIN:
+    case CSS_PROP_OBJECT_POSITION: {
+        QString raw = reconstructRawExpr(valueList);
+        if (!raw.isEmpty()) {
+            addProperty(propId, new CSSRawModernValueImpl(raw), important);
+            return true;
+        }
+        return false;
+    }
+    case CSS_PROP_JUSTIFY_ITEMS:
+        if (id == CSS_VAL_STRETCH || id == CSS_VAL_FLEX_START || id == CSS_VAL_FLEX_END ||
+                id == CSS_VAL_CENTER || id == CSS_VAL_BASELINE ||
+                id == CSS_VAL_START || id == CSS_VAL_END || id == CSS_VAL_LEFT || id == CSS_VAL_RIGHT) {
+            valid_primitive = true;
+        }
+        break;
+    case CSS_PROP_JUSTIFY_SELF:
+        if (id == CSS_VAL_AUTO || id == CSS_VAL_STRETCH || id == CSS_VAL_FLEX_START ||
+                id == CSS_VAL_FLEX_END || id == CSS_VAL_CENTER || id == CSS_VAL_BASELINE ||
+                id == CSS_VAL_START || id == CSS_VAL_END || id == CSS_VAL_LEFT || id == CSS_VAL_RIGHT) {
+            valid_primitive = true;
+        }
+        break;
+    case CSS_PROP_PLACE_ITEMS: {
+        const int num = valueList->size();
+        if (num < 1 || num > 2) return false;
+        Value *v1 = valueList->current();
+        if (!v1 || !v1->id) return false;
+        int id1 = v1->id;
+        valueList->next();
+        int id2 = id1;
+        if (num == 2) {
+            Value *v2 = valueList->current();
+            if (!v2 || !v2->id) return false;
+            id2 = v2->id;
+            valueList->next();
+        }
+        addProperty(CSS_PROP_ALIGN_ITEMS, new CSSPrimitiveValueImpl(id1), important);
+        addProperty(CSS_PROP_JUSTIFY_ITEMS, new CSSPrimitiveValueImpl(id2), important);
+        return true;
+    }
+    case CSS_PROP_PLACE_CONTENT: {
+        const int num = valueList->size();
+        if (num < 1 || num > 2) return false;
+        Value *v1 = valueList->current();
+        if (!v1 || !v1->id) return false;
+        int id1 = v1->id;
+        valueList->next();
+        int id2 = id1;
+        if (num == 2) {
+            Value *v2 = valueList->current();
+            if (!v2 || !v2->id) return false;
+            id2 = v2->id;
+            valueList->next();
+        }
+        addProperty(CSS_PROP_ALIGN_CONTENT, new CSSPrimitiveValueImpl(id1), important);
+        addProperty(CSS_PROP_JUSTIFY_CONTENT, new CSSPrimitiveValueImpl(id2), important);
+        return true;
+    }
+    case CSS_PROP_OBJECT_FIT:
+        if (id == CSS_VAL_FILL || id == CSS_VAL_CONTAIN || id == CSS_VAL_COVER ||
+                id == CSS_VAL_NONE || id == CSS_VAL_SCALE_DOWN) {
+            valid_primitive = true;
+        }
+        break;
+
     default:
         return parseSVGValue(propId, important);
 // #ifdef CSS_DEBUG
@@ -1297,6 +1668,8 @@ bool CSSParser::parseValue(int propId, bool important)
 
         if (id != 0) {
             parsedValue = new CSSPrimitiveValueImpl(id);
+        } else if (isCalcToken(value)) {
+            parsedValue = new CSSCalcValueImpl(qString(value->string));
         } else if (value->unit == CSSPrimitiveValue::CSS_STRING)
             parsedValue = new CSSPrimitiveValueImpl(domString(value->string),
                                                     (CSSPrimitiveValue::UnitTypes) value->unit);
@@ -1505,7 +1878,7 @@ bool CSSParser::parseBorderRadius(bool important)
             return false;
         }
 
-        horiz[c] = new CSSPrimitiveValueImpl(value->fValue, (CSSPrimitiveValue::UnitTypes) value->unit);
+        horiz[c] = createLengthOrCalcPrimitive(value);
         value = valueList->next();
     }
 
@@ -1530,7 +1903,7 @@ bool CSSParser::parseBorderRadius(bool important)
                 return false;
             }
 
-            vert[c] = new CSSPrimitiveValueImpl(value->fValue, (CSSPrimitiveValue::UnitTypes) value->unit);
+            vert[c] = createLengthOrCalcPrimitive(value);
             value = valueList->next();
         }
 
@@ -1555,6 +1928,159 @@ bool CSSParser::parseBorderRadius(bool important)
     for (int c = 0; c < 4; ++c)
         addProperty(properties[c], new CSSPrimitiveValueImpl(
                         new PairImpl(horiz[c].get(), vert[c].get())), important);
+    return true;
+}
+
+bool CSSParser::parseFlexFlowShorthand(bool important)
+{
+    int dirId = 0;
+    int wrapId = 0;
+    int count = 0;
+
+    while (Value *v = valueList->current()) {
+        if (count >= 2) {
+            return false;
+        }
+        int id = v->id;
+        if (!dirId && (id == CSS_VAL_ROW || id == CSS_VAL_ROW_REVERSE ||
+                       id == CSS_VAL_COLUMN || id == CSS_VAL_COLUMN_REVERSE)) {
+            dirId = id;
+        } else if (!wrapId && (id == CSS_VAL_NOWRAP || id == CSS_VAL_WRAP || id == CSS_VAL_WRAP_REVERSE)) {
+            wrapId = id;
+        } else {
+            return false;
+        }
+        ++count;
+        valueList->next();
+    }
+    if (count == 0) {
+        return false;
+    }
+    addProperty(CSS_PROP_FLEX_DIRECTION,
+                dirId ? static_cast<CSSValueImpl *>(new CSSPrimitiveValueImpl(dirId))
+                      : static_cast<CSSValueImpl *>(new CSSInitialValueImpl(true)),
+                important);
+    addProperty(CSS_PROP_FLEX_WRAP,
+                wrapId ? static_cast<CSSValueImpl *>(new CSSPrimitiveValueImpl(wrapId))
+                       : static_cast<CSSValueImpl *>(new CSSInitialValueImpl(true)),
+                important);
+    return true;
+}
+
+bool CSSParser::parseGapShorthand(bool important)
+{
+    const int num = valueList->size();
+    if (num < 1 || num > 2) {
+        return false;
+    }
+    Value *v1 = valueList->current();
+    if (!v1) {
+        return false;
+    }
+    CSSValueImpl *rowVal = nullptr;
+    if (v1->id == CSS_VAL_NORMAL) {
+        rowVal = new CSSPrimitiveValueImpl(CSS_VAL_NORMAL);
+    } else if (!v1->id && validUnit(v1, FLength | FPercent | FNonNeg, strict)) {
+        rowVal = createLengthOrCalcPrimitive(v1);
+    } else {
+        return false;
+    }
+    valueList->next();
+
+    CSSValueImpl *colVal = nullptr;
+    if (num == 2) {
+        Value *v2 = valueList->current();
+        if (!v2) {
+            delete rowVal;
+            return false;
+        }
+        if (v2->id == CSS_VAL_NORMAL) {
+            colVal = new CSSPrimitiveValueImpl(CSS_VAL_NORMAL);
+        } else if (!v2->id && validUnit(v2, FLength | FPercent | FNonNeg, strict)) {
+            colVal = createLengthOrCalcPrimitive(v2);
+        } else {
+            delete rowVal;
+            return false;
+        }
+        valueList->next();
+    } else {
+        colVal = rowVal;
+    }
+
+    addProperty(CSS_PROP_ROW_GAP, rowVal, important);
+    addProperty(CSS_PROP_COLUMN_GAP, colVal, important);
+    return true;
+}
+
+bool CSSParser::parseFlexShorthand(bool important)
+{
+    const int num = valueList->size();
+    if (num < 1 || num > 3) {
+        return false;
+    }
+    Value *v = valueList->current();
+    if (!v) {
+        return false;
+    }
+
+    if (num == 1 && v->id == CSS_VAL_NONE) {
+        addProperty(CSS_PROP_FLEX_GROW, new CSSPrimitiveValueImpl(0.0, CSSPrimitiveValue::CSS_NUMBER), important);
+        addProperty(CSS_PROP_FLEX_SHRINK, new CSSPrimitiveValueImpl(0.0, CSSPrimitiveValue::CSS_NUMBER), important);
+        addProperty(CSS_PROP_FLEX_BASIS, new CSSPrimitiveValueImpl(CSS_VAL_AUTO), important);
+        valueList->next();
+        return true;
+    }
+    if (num == 1 && v->id == CSS_VAL_AUTO) {
+        addProperty(CSS_PROP_FLEX_GROW, new CSSPrimitiveValueImpl(1.0, CSSPrimitiveValue::CSS_NUMBER), important);
+        addProperty(CSS_PROP_FLEX_SHRINK, new CSSPrimitiveValueImpl(1.0, CSSPrimitiveValue::CSS_NUMBER), important);
+        addProperty(CSS_PROP_FLEX_BASIS, new CSSPrimitiveValueImpl(CSS_VAL_AUTO), important);
+        valueList->next();
+        return true;
+    }
+
+    double flexGrow = 1.0;
+    double flexShrink = 1.0;
+    CSSValueImpl *flexBasis = nullptr;
+    bool hasGrow = false;
+    bool hasShrink = false;
+
+    while (v) {
+        if (!v->id && v->unit == CSSPrimitiveValue::CSS_NUMBER && v->fValue >= 0) {
+            if (!hasGrow) {
+                flexGrow = v->fValue;
+                hasGrow = true;
+            } else if (!hasShrink) {
+                flexShrink = v->fValue;
+                hasShrink = true;
+            } else if (!flexBasis && v->fValue == 0) {
+                flexBasis = new CSSPrimitiveValueImpl(0.0, CSSPrimitiveValue::CSS_PX);
+            } else {
+                delete flexBasis;
+                return false;
+            }
+        } else if (!flexBasis) {
+            if (v->id == CSS_VAL_AUTO || v->id == CSS_VAL_CONTENT) {
+                flexBasis = new CSSPrimitiveValueImpl(v->id);
+            } else if (!v->id && validUnit(v, FLength | FPercent | FNonNeg, strict)) {
+                flexBasis = createLengthOrCalcPrimitive(v);
+            } else {
+                return false;
+            }
+        } else {
+            delete flexBasis;
+            return false;
+        }
+        v = valueList->next();
+    }
+
+    if (!flexBasis) {
+        // Per CSS Flexbox spec: omitted flex-basis in `flex: <grow> [<shrink>]` defaults to 0% (0px)
+        flexBasis = new CSSPrimitiveValueImpl(0.0, CSSPrimitiveValue::CSS_PX);
+    }
+
+    addProperty(CSS_PROP_FLEX_GROW, new CSSPrimitiveValueImpl(flexGrow, CSSPrimitiveValue::CSS_NUMBER), important);
+    addProperty(CSS_PROP_FLEX_SHRINK, new CSSPrimitiveValueImpl(flexShrink, CSSPrimitiveValue::CSS_NUMBER), important);
+    addProperty(CSS_PROP_FLEX_BASIS, flexBasis, important);
     return true;
 }
 
@@ -1857,6 +2383,20 @@ CSSValueImpl *CSSParser::parseBackgroundImage(bool &didParse)
         } else {
             return nullptr;
         }
+    } else if (v->unit == CSSPrimitiveValue::CSS_DIMENSION) {
+        QString s = qString(v->string);
+        QString sl = s.toLower();
+        if (sl.startsWith(QLatin1String("linear-gradient(")) ||
+            sl.startsWith(QLatin1String("radial-gradient(")) ||
+            sl.startsWith(QLatin1String("repeating-linear-gradient(")) ||
+            sl.startsWith(QLatin1String("repeating-radial-gradient(")) ||
+            sl.startsWith(QLatin1String("-webkit-linear-gradient(")) ||
+            sl.startsWith(QLatin1String("-webkit-radial-gradient("))) {
+            didParse = true;
+            return new CSSGradientValueImpl(s);
+        }
+        didParse = false;
+        return nullptr;
     } else {
         didParse = false;
         return nullptr;
@@ -3072,9 +3612,28 @@ static const double dIntMax = INT_MAX;
 
 #include "parser.h"
 
+static inline bool isCustomPropIdentChar(unsigned short c)
+{
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '-' || c == '_' || c >= 0x80;
+}
+
 int DOM::CSSParser::lex(void *_yylval)
 {
     YYSTYPE *yylval = (YYSTYPE *)_yylval;
+
+    if (m_syntheticPos < m_syntheticTokens.size()) {
+        const SyntheticToken &st = m_syntheticTokens[m_syntheticPos++];
+        if (m_syntheticPos >= m_syntheticTokens.size()) {
+            m_syntheticTokens.clear();
+            m_syntheticPos = 0;
+        }
+        if (st.token == IDENT || st.token == STRING || st.token == DIMEN) {
+            yylval->string = st.str;
+        }
+        return st.token;
+    }
+
     int token = lex();
     int length;
     unsigned short *t = text(&length);
@@ -3082,6 +3641,193 @@ int DOM::CSSParser::lex(void *_yylval)
 #ifdef TOKEN_DEBUG
     qDebug("CSSTokenizer: got token %d: '%s'", token, token == END ? "" : QString((QChar *)t, length).toLatin1().constData());
 #endif
+
+    // Intercept CSS Custom Properties (--name: rawValue !important;)
+    if (token == '-' && yy_hold_char == '-') {
+        *yy_c_buf_p = yy_hold_char;
+        unsigned short *p = yytext + 2;
+        while (isCustomPropIdentChar(*p)) {
+            ++p;
+        }
+        if (p > yytext + 2) {
+            int nameLen = static_cast<int>(p - yytext);
+            ParseString namePs = internSyntheticSlice(yytext, nameLen);
+            unsigned short *afterName = p;
+
+            // Check if followed by optional whitespace + ':' (custom property declaration)
+            unsigned short *q = afterName;
+            while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n' || *q == '\f') {
+                ++q;
+            }
+            if (*q == ':') {
+                ++q; // consume ':'
+                while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n' || *q == '\f') {
+                    ++q;
+                }
+                unsigned short *valStart = q;
+                int parenDepth = 0, bracketDepth = 0, braceDepth = 0;
+                while (*q != 0) {
+                    unsigned short ch = *q;
+                    if (ch == '"' || ch == '\'') {
+                        unsigned short quote = ch;
+                        ++q;
+                        while (*q != 0) {
+                            if (*q == '\\' && q[1] != 0) {
+                                q += 2;
+                                continue;
+                            }
+                            if (*q == quote) {
+                                ++q;
+                                break;
+                            }
+                            ++q;
+                        }
+                        continue;
+                    }
+                    if (ch == '/' && q[1] == '*') {
+                        q += 2;
+                        while (*q != 0 && !(q[0] == '*' && q[1] == '/')) {
+                            ++q;
+                        }
+                        if (*q != 0) {
+                            q += 2;
+                        }
+                        continue;
+                    }
+                    if (ch == '(') {
+                        ++parenDepth;
+                    } else if (ch == ')' && parenDepth > 0) {
+                        --parenDepth;
+                    } else if (ch == '[') {
+                        ++bracketDepth;
+                    } else if (ch == ']' && bracketDepth > 0) {
+                        --bracketDepth;
+                    } else if (ch == '{') {
+                        ++braceDepth;
+                    } else if (ch == '}') {
+                        if (braceDepth == 0 && parenDepth == 0 && bracketDepth == 0) {
+                            break;
+                        }
+                        if (braceDepth > 0) {
+                            --braceDepth;
+                        }
+                    } else if (ch == ';' && parenDepth == 0 && bracketDepth == 0 && braceDepth == 0) {
+                        break;
+                    }
+                    ++q;
+                }
+
+                QString rawVal = QString(reinterpret_cast<const QChar *>(valStart), static_cast<int>(q - valStart)).trimmed();
+                bool isImp = false;
+                // Check for trailing !important
+                int bangIdx = rawVal.lastIndexOf(QLatin1Char('!'));
+                if (bangIdx != -1) {
+                    QString afterBang = rawVal.mid(bangIdx + 1).trimmed();
+                    if (afterBang.compare(QLatin1String("important"), Qt::CaseInsensitive) == 0) {
+                        isImp = true;
+                        rawVal = rawVal.left(bangIdx).trimmed();
+                    }
+                }
+
+                // Leave q pointing at ';' or '}' or EOF so normal parser handles declaration end
+                yy_c_buf_p = q;
+                yy_hold_char = *yy_c_buf_p;
+
+                ParseString valPs = internSyntheticString(rawVal);
+                m_syntheticTokens.clear();
+                m_syntheticPos = 0;
+                m_syntheticTokens.append(SyntheticToken{':', ParseString{nullptr, 0}});
+                m_syntheticTokens.append(SyntheticToken{STRING, valPs});
+                if (isImp) {
+                    m_syntheticTokens.append(SyntheticToken{IMPORTANT_SYM, ParseString{nullptr, 0}});
+                }
+
+                yylval->string = namePs;
+                return IDENT;
+            } else {
+                yy_c_buf_p = afterName;
+                yy_hold_char = *yy_c_buf_p;
+                yylval->string = namePs;
+                return IDENT;
+            }
+        }
+    }
+
+    // Intercept calc/var/min/max/clamp/repeat/minmax/gradient/transform functions as balanced DIMEN tokens
+    if (token == FUNCTION) {
+        QString fnLower = QString(reinterpret_cast<const QChar *>(t), length).toLower();
+        if (fnLower == QLatin1String("calc(") ||
+            fnLower == QLatin1String("var(") ||
+            fnLower == QLatin1String("min(") ||
+            fnLower == QLatin1String("max(") ||
+            fnLower == QLatin1String("clamp(") ||
+            fnLower == QLatin1String("repeat(") ||
+            fnLower == QLatin1String("minmax(") ||
+            fnLower == QLatin1String("linear-gradient(") ||
+            fnLower == QLatin1String("radial-gradient(") ||
+            fnLower == QLatin1String("repeating-linear-gradient(") ||
+            fnLower == QLatin1String("repeating-radial-gradient(") ||
+            fnLower == QLatin1String("-webkit-linear-gradient(") ||
+            fnLower == QLatin1String("-webkit-radial-gradient(") ||
+            fnLower == QLatin1String("translate(") ||
+            fnLower == QLatin1String("translatex(") ||
+            fnLower == QLatin1String("translatey(") ||
+            fnLower == QLatin1String("translate3d(") ||
+            fnLower == QLatin1String("scale(") ||
+            fnLower == QLatin1String("scalex(") ||
+            fnLower == QLatin1String("scaley(") ||
+            fnLower == QLatin1String("rotate(") ||
+            fnLower == QLatin1String("rotatez(")) {
+            *yy_c_buf_p = yy_hold_char;
+            unsigned short *p = yy_c_buf_p;
+            int depth = 1;
+            while (*p != 0 && depth > 0) {
+                unsigned short ch = *p;
+                if (ch == '"' || ch == '\'') {
+                    unsigned short quote = ch;
+                    ++p;
+                    while (*p != 0) {
+                        if (*p == '\\' && p[1] != 0) {
+                            p += 2;
+                            continue;
+                        }
+                        if (*p == quote) {
+                            ++p;
+                            break;
+                        }
+                        ++p;
+                    }
+                    continue;
+                }
+                if (ch == '/' && p[1] == '*') {
+                    p += 2;
+                    while (*p != 0 && !(p[0] == '*' && p[1] == '/')) {
+                        ++p;
+                    }
+                    if (*p != 0) {
+                        p += 2;
+                    }
+                    continue;
+                }
+                if (ch == '(') {
+                    ++depth;
+                } else if (ch == ')') {
+                    --depth;
+                }
+                ++p;
+            }
+            if (depth == 0) {
+                ParseString fullPs = internSyntheticSlice(t, static_cast<int>(p - t));
+                yy_c_buf_p = p;
+                yy_hold_char = *yy_c_buf_p;
+                yylval->string = fullPs;
+                return DIMEN;
+            }
+            // Unclosed function: restore flex hold char and fall through
+            yy_hold_char = *yy_c_buf_p;
+            *yy_c_buf_p = 0;
+        }
+    }
     switch (token) {
     case '{':
         block_nesting++;

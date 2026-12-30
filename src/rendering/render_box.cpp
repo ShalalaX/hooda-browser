@@ -30,6 +30,9 @@
 //#define CLIP_DEBUG
 
 #include <QPainter>
+#include <QLinearGradient>
+#include <QRadialGradient>
+#include <cmath>
 
 #include "misc/loader.h"
 #include "rendering/render_form.h"
@@ -67,6 +70,8 @@ RenderBox::RenderBox(DOM::NodeImpl *node)
     m_marginBottom = 0;
     m_marginLeft = 0;
     m_marginRight = 0;
+    m_overrideWidth = -1;
+    m_overrideHeight = -1;
     m_staticX = 0;
     m_staticY = 0;
 
@@ -376,6 +381,219 @@ int RenderBox::calcContentWidth(int w) const
 
 // --------------------- painting stuff -------------------------------
 
+static QPainterPath buildRoundedRectPath(const QRectF &rect,
+                                         qreal tlX, qreal tlY, qreal trX, qreal trY,
+                                         qreal blX, qreal blY, qreal brX, qreal brY)
+{
+    QPainterPath path;
+    if (rect.width() <= 0.0 || rect.height() <= 0.0) {
+        return path;
+    }
+    const qreal maxRx = rect.width() * 0.5;
+    const qreal maxRy = rect.height() * 0.5;
+    tlX = qBound<qreal>(0.0, tlX, maxRx); tlY = qBound<qreal>(0.0, tlY, maxRy);
+    trX = qBound<qreal>(0.0, trX, maxRx); trY = qBound<qreal>(0.0, trY, maxRy);
+    blX = qBound<qreal>(0.0, blX, maxRx); blY = qBound<qreal>(0.0, blY, maxRy);
+    brX = qBound<qreal>(0.0, brX, maxRx); brY = qBound<qreal>(0.0, brY, maxRy);
+
+    if (tlX == 0 && tlY == 0 && trX == 0 && trY == 0 &&
+        blX == 0 && blY == 0 && brX == 0 && brY == 0) {
+        path.addRect(rect);
+        return path;
+    }
+
+    if (trX > 0 && trY > 0) {
+        QRectF r(rect.right() - trX * 2.0, rect.top(), trX * 2.0, trY * 2.0);
+        path.arcMoveTo(r, 0);
+        path.arcTo(r, 0, 90);
+    } else {
+        path.moveTo(rect.right(), rect.top());
+    }
+    if (tlX > 0 && tlY > 0) {
+        QRectF r(rect.left(), rect.top(), tlX * 2.0, tlY * 2.0);
+        path.arcTo(r, 90, 90);
+    } else {
+        path.lineTo(rect.left(), rect.top());
+    }
+    if (blX > 0 && blY > 0) {
+        QRectF r(rect.left(), rect.bottom() - blY * 2.0, blX * 2.0, blY * 2.0);
+        path.arcTo(r, 180, 90);
+    } else {
+        path.lineTo(rect.left(), rect.bottom());
+    }
+    if (brX > 0 && brY > 0) {
+        QRectF r(rect.right() - brX * 2.0, rect.bottom() - brY * 2.0, brX * 2.0, brY * 2.0);
+        path.arcTo(r, 270, 90);
+    } else {
+        path.lineTo(rect.right(), rect.bottom());
+    }
+    path.closeSubpath();
+    return path;
+}
+
+void RenderBox::applyStyleTransform(QPainter *p, int _tx, int _ty) const
+{
+    if (!style() || !style()->hasTransform()) {
+        return;
+    }
+    const int w = width();
+    const int h = height();
+    const qreal ox = _tx + style()->transformOriginX().width(w);
+    const qreal oy = _ty + style()->transformOriginY().width(h);
+    p->translate(ox, oy);
+    const QVector<TransformOp> &ops = style()->transforms();
+    for (int i = 0; i < ops.size(); ++i) {
+        const TransformOp &op = ops.at(i);
+        switch (op.kind) {
+        case TransformOp::Translate:
+            p->translate(op.tx.width(w), op.ty.width(h));
+            break;
+        case TransformOp::Scale:
+            p->scale(op.sx, op.sy);
+            break;
+        case TransformOp::Rotate:
+            p->rotate(op.angleDeg);
+            break;
+        }
+    }
+    p->translate(-ox, -oy);
+}
+
+void RenderBox::paintBoxShadow(QPainter *p, int _tx, int _ty, int w, int h, bool paintInset) const
+{
+    BoxShadowData *head = style() ? style()->boxShadow() : nullptr;
+    if (!head || w <= 0 || h <= 0) {
+        return;
+    }
+
+    QVector<const BoxShadowData *> shadows;
+    for (const BoxShadowData *s = head; s; s = s->next) {
+        if (s->inset == paintInset) {
+            shadows.append(s);
+        }
+    }
+    if (shadows.isEmpty()) {
+        return;
+    }
+
+    QPoint tl(0, 0), tr(0, 0), bl(0, 0), br(0, 0);
+    if (style()->hasBorderRadius()) {
+        calcBorderRadii(tl, tr, bl, br, w, h);
+    }
+
+    p->save();
+    p->setRenderHint(QPainter::Antialiasing, true);
+
+    if (!paintInset) {
+        // Clip outside the element's border box so transparent boxes don't show outset shadow underneath
+        const QPainterPath boxPath = buildRoundedRectPath(
+            QRectF(_tx, _ty, w, h), tl.x(), tl.y(), tr.x(), tr.y(), bl.x(), bl.y(), br.x(), br.y());
+        for (int idx = shadows.size() - 1; idx >= 0; --idx) {
+            const BoxShadowData *sd = shadows.at(idx);
+            QColor baseColor = sd->color.isValid() ? sd->color : style()->color();
+            if (baseColor.alpha() == 0) {
+                continue;
+            }
+            const int blur = qMax(0, sd->blur);
+            const int spread = sd->spread;
+            const int pad = blur + qAbs(spread) + qAbs(sd->x) + qAbs(sd->y) + 8;
+            QPainterPath outerBounds;
+            outerBounds.addRect(QRectF(_tx - pad, _ty - pad, w + pad * 2, h + pad * 2));
+            QPainterPath clipPath = outerBounds.subtracted(boxPath);
+
+            p->save();
+            p->setClipPath(clipPath, Qt::IntersectClip);
+
+            if (blur <= 1) {
+                const qreal exp = spread;
+                QRectF sr(_tx + sd->x - exp, _ty + sd->y - exp, w + exp * 2.0, h + exp * 2.0);
+                qreal radAdj = qMax<qreal>(0.0, exp);
+                QPainterPath sp = buildRoundedRectPath(
+                    sr,
+                    tl.x() > 0 ? tl.x() + radAdj : 0, tl.y() > 0 ? tl.y() + radAdj : 0,
+                    tr.x() > 0 ? tr.x() + radAdj : 0, tr.y() > 0 ? tr.y() + radAdj : 0,
+                    bl.x() > 0 ? bl.x() + radAdj : 0, bl.y() > 0 ? bl.y() + radAdj : 0,
+                    br.x() > 0 ? br.x() + radAdj : 0, br.y() > 0 ? br.y() + radAdj : 0);
+                p->fillPath(sp, baseColor);
+            } else {
+                const int steps = qBound(4, blur / 2, 12);
+                const qreal halfBlur = blur * 0.5;
+                const qreal baseAlpha = baseColor.alphaF();
+                for (int s = steps - 1; s >= 0; --s) {
+                    const qreal t = (steps > 1) ? (qreal(s) / qreal(steps - 1)) : 0.0; // 0 = tightest, 1 = outermost
+                    const qreal exp = spread - halfBlur * 0.35 + t * (halfBlur * 1.35);
+                    QRectF sr(_tx + sd->x - exp, _ty + sd->y - exp, w + exp * 2.0, h + exp * 2.0);
+                    if (sr.width() <= 0 || sr.height() <= 0) {
+                        continue;
+                    }
+                    const qreal radAdj = qMax<qreal>(0.0, exp);
+                    QPainterPath sp = buildRoundedRectPath(
+                        sr,
+                        tl.x() > 0 ? qMax<qreal>(0.0, tl.x() + radAdj) : 0, tl.y() > 0 ? qMax<qreal>(0.0, tl.y() + radAdj) : 0,
+                        tr.x() > 0 ? qMax<qreal>(0.0, tr.x() + radAdj) : 0, tr.y() > 0 ? qMax<qreal>(0.0, tr.y() + radAdj) : 0,
+                        bl.x() > 0 ? qMax<qreal>(0.0, bl.x() + radAdj) : 0, bl.y() > 0 ? qMax<qreal>(0.0, bl.y() + radAdj) : 0,
+                        br.x() > 0 ? qMax<qreal>(0.0, br.x() + radAdj) : 0, br.y() > 0 ? qMax<qreal>(0.0, br.y() + radAdj) : 0);
+                    // Smooth falloff so cumulative layered alpha matches baseColor near inner edge
+                    const qreal weight = (1.0 - t * 0.85);
+                    const qreal layerAlpha = qBound<qreal>(0.01, (baseAlpha / qreal(steps)) * weight * 1.65, baseAlpha);
+                    QColor c = baseColor;
+                    c.setAlphaF(layerAlpha);
+                    p->fillPath(sp, c);
+                }
+            }
+            p->restore();
+        }
+    } else {
+        // Inset shadow: clip inside padding box and draw outer minus shifted/shrunk hole
+        const int blw = borderLeft(), brw = borderRight(), btw = borderTop(), bbw = borderBottom();
+        QRectF padRect(_tx + blw, _ty + btw, w - blw - brw, h - btw - bbw);
+        if (padRect.width() > 0 && padRect.height() > 0) {
+            const QPainterPath padPath = buildRoundedRectPath(
+                padRect,
+                qMax(0, tl.x() - blw), qMax(0, tl.y() - btw),
+                qMax(0, tr.x() - brw), qMax(0, tr.y() - btw),
+                qMax(0, bl.x() - blw), qMax(0, bl.y() - bbw),
+                qMax(0, br.x() - brw), qMax(0, br.y() - bbw));
+            p->setClipPath(padPath, Qt::IntersectClip);
+
+            for (int idx = shadows.size() - 1; idx >= 0; --idx) {
+                const BoxShadowData *sd = shadows.at(idx);
+                QColor baseColor = sd->color.isValid() ? sd->color : style()->color();
+                if (baseColor.alpha() == 0) {
+                    continue;
+                }
+                const int blur = qMax(0, sd->blur);
+                const int spread = sd->spread;
+                const int steps = (blur <= 1) ? 1 : qBound(4, blur / 2, 10);
+                const qreal baseAlpha = baseColor.alphaF();
+                QPainterPath outerFrame;
+                outerFrame.addRect(padRect.adjusted(-blur - 32, -blur - 32, blur + 32, blur + 32));
+
+                for (int s = 0; s < steps; ++s) {
+                    const qreal t = (steps > 1) ? (qreal(s) / qreal(steps - 1)) : 0.0;
+                    const qreal insetAmt = spread + t * (blur * 0.65);
+                    QRectF hole = padRect.translated(sd->x, sd->y).adjusted(insetAmt, insetAmt, -insetAmt, -insetAmt);
+                    QPainterPath holePath = buildRoundedRectPath(
+                        hole,
+                        qMax<qreal>(0.0, tl.x() - blw - insetAmt), qMax<qreal>(0.0, tl.y() - btw - insetAmt),
+                        qMax<qreal>(0.0, tr.x() - brw - insetAmt), qMax<qreal>(0.0, tr.y() - btw - insetAmt),
+                        qMax<qreal>(0.0, bl.x() - blw - insetAmt), qMax<qreal>(0.0, bl.y() - bbw - insetAmt),
+                        qMax<qreal>(0.0, br.x() - brw - insetAmt), qMax<qreal>(0.0, br.y() - bbw - insetAmt));
+                    QPainterPath ring = outerFrame.subtracted(holePath);
+                    QColor c = baseColor;
+                    if (steps > 1) {
+                        const qreal weight = 1.0 - t * 0.8;
+                        c.setAlphaF(qBound<qreal>(0.01, (baseAlpha / qreal(steps)) * weight * 1.5, baseAlpha));
+                    }
+                    p->fillPath(ring, c);
+                }
+            }
+        }
+    }
+
+    p->restore();
+}
+
 void RenderBox::paint(PaintInfo &i, int _tx, int _ty)
 {
     _tx += m_x;
@@ -385,9 +603,19 @@ void RenderBox::paint(PaintInfo &i, int _tx, int _ty)
         m_layer->subtractScrollOffset(_tx, _ty);
     }
 
+    const bool hasXform = style() && style()->hasTransform();
+    if (hasXform) {
+        i.p->save();
+        applyStyleTransform(i.p, _tx, _ty);
+    }
+
     // default implementation. Just pass things through to the children
     for (RenderObject *child = firstChild(); child; child = child->nextSibling()) {
         child->paint(i, _tx, _ty);
+    }
+
+    if (hasXform) {
+        i.p->restore();
     }
 }
 
@@ -460,12 +688,22 @@ void RenderBox::paintBoxDecorations(PaintInfo &paintInfo, int _tx, int _ty)
     _ty -= borderTopExtra();
     QRect cr = QRect(_tx, _ty, w, h).intersected(paintInfo.r);
 
+    // Outset box-shadow paints behind the box background
+    if (style()->boxShadow()) {
+        paintBoxShadow(paintInfo.p, _tx, _ty, w, h, false);
+    }
+
     // The <body> only paints its background if the root element has defined a background
     // independent of the body.  Go through the DOM to get to the root element's render object,
     // since the root could be inline and wrapped in an anonymous block.
 
     if (!isBody() || !document()->isHTMLDocument() || document()->documentElement()->renderer()->style()->hasBackground()) {
         paintAllBackgrounds(paintInfo.p, style()->backgroundColor(), style()->backgroundLayers(), cr, _tx, _ty, w, h);
+    }
+
+    // Inset box-shadow paints above the box background and below the border
+    if (style()->boxShadow()) {
+        paintBoxShadow(paintInfo.p, _tx, _ty, w, h, true);
     }
 
     if (style()->hasBorder()) {
@@ -610,6 +848,73 @@ void RenderBox::paintBackgroundExtended(QPainter *p, const QColor &c, const Back
             p->fillPath(path, bgColor);
         } else {
             p->fillRect(clipr.x(), clipr.y(), clipr.width(), clipr.height(), bgColor);
+        }
+    }
+
+    // Paint CSS linear-gradient() / radial-gradient() background layer
+    if (bgLayer->backgroundGradient().isValid() && w > 0 && h > 0) {
+        const CSSGradientData &g = bgLayer->backgroundGradient();
+        auto applyStops = [&](QGradient &qgrad) {
+            const int n = g.stops.size();
+            QVector<double> pos(n, -1.0);
+            for (int i = 0; i < n; ++i) {
+                pos[i] = g.stops[i].position;
+            }
+            if (n > 0 && pos[0] < 0.0) {
+                pos[0] = 0.0;
+            }
+            if (n > 1 && pos[n - 1] < 0.0) {
+                pos[n - 1] = 1.0;
+            }
+            int i = 0;
+            while (i < n) {
+                if (pos[i] < 0.0) {
+                    int start = i - 1;
+                    int end = i;
+                    while (end < n && pos[end] < 0.0) {
+                        ++end;
+                    }
+                    double p0 = (start >= 0) ? pos[start] : 0.0;
+                    double p1 = (end < n) ? pos[end] : 1.0;
+                    int span = end - start;
+                    for (int k = 1; k < span; ++k) {
+                        pos[start + k] = p0 + (p1 - p0) * (double(k) / double(span));
+                    }
+                    i = end;
+                } else {
+                    ++i;
+                }
+            }
+            for (int k = 0; k < n; ++k) {
+                qgrad.setColorAt(qBound(0.0, pos[k], 1.0), g.stops[k].color);
+            }
+        };
+
+        const qreal cx = _tx + w * 0.5;
+        const qreal cy = _ty + h * 0.5;
+        QBrush gradBrush;
+        if (g.type == GRAD_LINEAR) {
+            const double rad = g.angleDeg * 3.14159265358979323846 / 180.0;
+            const double dx = std::sin(rad);
+            const double dy = -std::cos(rad);
+            const double halfLen = (std::abs(w * dx) + std::abs(h * dy)) * 0.5;
+            QLinearGradient lg(cx - dx * halfLen, cy - dy * halfLen,
+                               cx + dx * halfLen, cy + dy * halfLen);
+            applyStops(lg);
+            gradBrush = QBrush(lg);
+        } else if (g.type == GRAD_RADIAL) {
+            const qreal radius = 0.5 * std::hypot(double(w), double(h));
+            QRadialGradient rg(QPointF(cx, cy), qMax<qreal>(1.0, radius));
+            applyStops(rg);
+            gradBrush = QBrush(rg);
+        }
+
+        if (gradBrush.style() != Qt::NoBrush) {
+            if (!path.isEmpty()) {
+                p->fillPath(path, gradBrush);
+            } else {
+                p->fillRect(clipr.x(), clipr.y(), clipr.width(), clipr.height(), gradBrush);
+            }
         }
     }
 
@@ -1168,6 +1473,13 @@ void RenderBox::relativePositionOffset(int &tx, int &ty) const
             if (ph != -1) {
                 ty += neg ? -ph : ph;
             }
+        } else if (style()->top().isCalculated()) {
+            int ph = calcPercentageHeight(style()->top());
+            if (ph != -1) {
+                ty += ph;
+            } else {
+                ty += style()->top().width(containingBlockHeight());
+            }
         } else {
             ty += style()->top().width(containingBlockHeight());
         }
@@ -1178,6 +1490,13 @@ void RenderBox::relativePositionOffset(int &tx, int &ty) const
             int ph = calcPercentageHeight(Length((neg ? -p : p), Percent));
             if (ph != -1) {
                 ty -= neg ? -ph : ph;
+            }
+        } else if (style()->bottom().isCalculated()) {
+            int ph = calcPercentageHeight(style()->bottom());
+            if (ph != -1) {
+                ty -= ph;
+            } else {
+                ty -= style()->bottom().width(containingBlockHeight());
             }
         } else {
             ty -= style()->bottom().width(containingBlockHeight());
@@ -1190,6 +1509,10 @@ void RenderBox::calcWidth()
 #ifdef DEBUG_LAYOUT
     qCDebug(KHTML_LOG) << "RenderBox(" << renderName() << ")::calcWidth()";
 #endif
+    if (hasOverrideWidth()) {
+        m_width = static_cast<short>(qMax(0, m_overrideWidth));
+        return;
+    }
     if (isPositioned()) {
         calcAbsoluteHorizontal();
     } else {
@@ -1352,6 +1675,11 @@ void RenderBox::calcHeight()
         return;
     }
 
+    if (hasOverrideHeight()) {
+        m_height = qMax(0, m_overrideHeight);
+        return;
+    }
+
     if (isPositioned()) {
         calcAbsoluteVertical();
     } else {
@@ -1410,7 +1738,7 @@ int RenderBox::calcHeightUsing(const Length &h)
     if (!h.isAuto()) {
         if (h.isFixed()) {
             height = h.value();
-        } else if (h.isPercent()) {
+        } else if (h.isPercent() || h.isCalculated()) {
             height = calcPercentageHeight(h);
         }
         if (height != -1) {
@@ -1445,9 +1773,11 @@ int RenderBox::calcPercentageHeight(const Length &height) const
 
     // Otherwise we only use our percentage height if our containing block had a specified
     // height.
-    else if (cb->style()->height().isFixed()) {
+    else if (cb->hasOverrideHeight()) {
+        result = qMax(0, cb->overrideHeight() - cb->borderTop() - cb->borderBottom() - cb->paddingTop() - cb->paddingBottom());
+    } else if (cb->style()->height().isFixed()) {
         result = cb->calcContentHeight(cb->style()->height().value());
-    } else if (cb->style()->height().isPercent()) {
+    } else if (cb->style()->height().isPercent() || cb->style()->height().isCalculated()) {
         // We need to recur and compute the percentage height for our containing block.
         result = cb->calcPercentageHeight(cb->style()->height());
         if (result != -1) {
@@ -1532,7 +1862,8 @@ int RenderBox::calcReplacedWidthUsing(WidthType widthType) const
     switch (w.type()) {
     case Fixed:
         return calcContentWidth(w.value());
-    case Percent: {
+    case Percent:
+    case Calculated: {
         const int cw = containingBlockWidth();
         if (cw > 0) {
             int result = calcContentWidth(w.minWidth(cw));
@@ -1575,7 +1906,8 @@ int RenderBox::calcReplacedHeightUsing(HeightType heightType) const
     switch (h.type()) {
     case Fixed:
         return calcContentHeight(h.value());
-    case Percent: {
+    case Percent:
+    case Calculated: {
         int th = calcPercentageHeight(h);
         if (th != -1) {
             return calcContentHeight(th);
@@ -1594,6 +1926,10 @@ int RenderBox::availableHeight() const
 
 int RenderBox::availableHeightUsing(const Length &h) const
 {
+    if (hasOverrideHeight()) {
+        return qMax(0, m_overrideHeight - borderTop() - borderBottom() - paddingTop() - paddingBottom());
+    }
+
     if (h.isFixed()) {
         return calcContentHeight(h.value());
     }
@@ -1609,13 +1945,13 @@ int RenderBox::availableHeightUsing(const Length &h) const
     // We need to stop here, since we don't want to increase the height of the table
     // artificially.  We're going to rely on this cell getting expanded to some new
     // height, and then when we lay out again we'll use the calculation below.
-    if (isTableCell() && (h.isAuto() || h.isPercent())) {
+    if (isTableCell() && (h.isAuto() || h.isPercent() || h.isCalculated())) {
         const RenderTableCell *tableCell = static_cast<const RenderTableCell *>(this);
         return tableCell->cellPercentageHeight() -
                (borderTop() + borderBottom() + paddingTop() + paddingBottom());
     }
 
-    if (h.isPercent()) {
+    if (h.isPercent() || h.isCalculated()) {
         return calcContentHeight(h.width(containingBlock()->availableHeight()));
     }
 
@@ -1634,6 +1970,10 @@ int RenderBox::availableWidth() const
 
 int RenderBox::availableWidthUsing(const Length &w) const
 {
+    if (hasOverrideWidth()) {
+        return qMax(0, m_overrideWidth - borderLeft() - borderRight() - paddingLeft() - paddingRight());
+    }
+
     if (w.isFixed()) {
         return calcContentWidth(w.value());
     }
@@ -1642,7 +1982,7 @@ int RenderBox::availableWidthUsing(const Length &w) const
         return static_cast<const RenderCanvas *>(this)->viewportWidth();
     }
 
-    if (w.isPercent()) {
+    if (w.isPercent() || w.isCalculated()) {
         return calcContentWidth(w.width(containingBlock()->availableWidth()));
     }
 

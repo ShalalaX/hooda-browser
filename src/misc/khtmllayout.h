@@ -45,36 +45,52 @@ enum HAlign { HDefault, Left, HCenter, Right, HNone = 0 };
 /*
  * %multiLength and %Length
  */
-enum LengthType { Auto = 0, Relative, Percent, Fixed, Static };
+enum LengthType { Auto = 0, Relative, Percent, Fixed, Static, Calculated };
 struct Length {
-    Length() : m_value(0) {}
+    Length() : m_value(0), m_calcPercent(0.0f), m_calcPixels(0.0f) {}
 
-    Length(LengthType t): m_value(t) {}
+    Length(LengthType t): m_value(t), m_calcPercent(0.0f), m_calcPixels(0.0f) {}
 
     Length(int v, LengthType t, bool q = false)
-        : m_value((v * 16) | (q << 3) | t)
+        : m_value((v * 16) | (q << 3) | t), m_calcPercent(0.0f), m_calcPixels(0.0f)
     {
-        assert(t != Percent);
+        assert(t != Percent && t != Calculated);
     }
 
     Length(double v, LengthType t, bool q = false)
-        : m_value(static_cast<int>(v *PERCENT_SCALE_FACTOR) * 16 | (q << 3) | t)
+        : m_value(static_cast<int>(v * PERCENT_SCALE_FACTOR) * 16 | (q << 3) | t),
+          m_calcPercent(0.0f), m_calcPixels(0.0f)
     {
         assert(t == Percent);
     }
 
+    Length(double percent, double pixels, LengthType t)
+        : m_value(t), m_calcPercent(static_cast<float>(percent)), m_calcPixels(static_cast<float>(pixels))
+    {
+        assert(t == Calculated);
+    }
+
     bool operator==(const Length &o) const
     {
-        return m_value == o.m_value;
+        if (m_value != o.m_value) {
+            return false;
+        }
+        if (type() == Calculated) {
+            return m_calcPercent == o.m_calcPercent && m_calcPixels == o.m_calcPixels;
+        }
+        return true;
     }
     bool operator!=(const Length &o) const
     {
-        return m_value != o.m_value;
+        return !(*this == o);
     }
 
     int value() const
     {
         assert(type() != Percent);
+        if (type() == Calculated) {
+            return static_cast<int>(round(m_calcPixels));
+        }
         return rawValue();
     }
 
@@ -85,8 +101,16 @@ struct Length {
 
     double percent() const
     {
+        if (type() == Calculated) {
+            return static_cast<double>(m_calcPercent);
+        }
         assert(type() == Percent);
         return static_cast<double>(rawValue()) / PERCENT_SCALE_FACTOR;
+    }
+
+    double calcPixels() const
+    {
+        return static_cast<double>(m_calcPixels);
     }
 
     LengthType type() const
@@ -96,7 +120,9 @@ struct Length {
 
     void setValue(LengthType t, int value)
     {
-        assert(t != Percent);
+        assert(t != Percent && t != Calculated);
+        m_calcPercent = 0.0f;
+        m_calcPixels = 0.0f;
         setRawValue(t, value);
     }
 
@@ -119,6 +145,8 @@ struct Length {
     void setValue(LengthType t, double value)
     {
         assert(t == Percent);
+        m_calcPercent = 0.0f;
+        m_calcPixels = 0.0f;
         m_value = static_cast<int>(value * PERCENT_SCALE_FACTOR) * 16 | (m_value & 0x8) | t;
     }
 
@@ -138,6 +166,8 @@ struct Length {
             return value();
         case Percent:
             return maxValue * rawValue() / (100 * PERCENT_SCALE_FACTOR);
+        case Calculated:
+            return static_cast<int>(round(maxValue * static_cast<double>(m_calcPercent) / 100.0 + static_cast<double>(m_calcPixels)));
         case Auto:
             return maxValue;
         default:
@@ -154,6 +184,8 @@ struct Length {
             return value();
         case Percent:
             return maxValue * rawValue() / (100 * PERCENT_SCALE_FACTOR);
+        case Calculated:
+            return static_cast<int>(round(maxValue * static_cast<double>(m_calcPercent) / 100.0 + static_cast<double>(m_calcPixels)));
         case Auto:
         default:
             return 0;
@@ -167,6 +199,8 @@ struct Length {
             return value();
         case Percent:
             return static_cast<int>(round(maxValue * percent() / 100.0));
+        case Calculated:
+            return static_cast<int>(round(maxValue * static_cast<double>(m_calcPercent) / 100.0 + static_cast<double>(m_calcPixels)));
         case Auto:
         default:
             return 0;
@@ -175,18 +209,27 @@ struct Length {
 
     bool isUndefined() const
     {
-        return rawValue() == UNDEFINED;
+        return type() != Calculated && rawValue() == UNDEFINED;
     }
     bool isZero() const
     {
+        if (type() == Calculated) {
+            return m_calcPercent == 0.0f && m_calcPixels == 0.0f;
+        }
         return !(m_value & ~0xF);
     }
     bool isPositive() const
     {
+        if (type() == Calculated) {
+            return m_calcPercent > 0.0f || m_calcPixels > 0.0f;
+        }
         return rawValue() > 0;
     }
     bool isNegative() const
     {
+        if (type() == Calculated) {
+            return m_calcPercent < 0.0f || (m_calcPercent == 0.0f && m_calcPixels < 0.0f);
+        }
         return rawValue() < 0;
     }
 
@@ -206,6 +249,10 @@ struct Length {
     {
         return type() == Fixed;
     }
+    bool isCalculated() const
+    {
+        return type() == Calculated;
+    }
     bool isQuirk() const
     {
         return (m_value >> 3) & 1;
@@ -213,6 +260,8 @@ struct Length {
 
 private:
     int m_value;
+    float m_calcPercent;
+    float m_calcPixels;
 };
 
 }

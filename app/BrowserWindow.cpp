@@ -2,6 +2,7 @@
 #include "Settings.h"
 #include "SettingsPage.h"
 
+#include <ExtensionManager.h>
 #include <NexusJSRuntime.h>
 #include <ecma/kjs_proxy.h>
 #include <khtml_part.h>
@@ -12,9 +13,14 @@
 #include <QAction>
 #include <QApplication>
 #include <QDateTime>
+#include <QDialog>
+#include <QDir>
 #include <QDockWidget>
 #include <QFileInfo>
 #include <QHBoxLayout>
+#include <QIcon>
+#include <QJsonArray>
+#include <QJsonObject>
 #include <QKeySequence>
 #include <QLabel>
 #include <QLineEdit>
@@ -42,7 +48,7 @@ static QString welcomeHtml() {
 <html>
 <head>
 <meta charset="utf-8">
-<title>Neo Nexus — Dashboard</title>
+<title>Hooda — Dashboard</title>
 <style>
 body {
     margin: 0;
@@ -181,13 +187,14 @@ table.grid th {
 <div class="wrap">
     <div class="hero">
         <div class="badges">
-            <span class="badge">NEO NEXUS 0.2</span>
-            <span class="badge alt">NEXUSCORE · QT 6</span>
+            <span class="badge">HOODA 0.3</span>
+            <span class="badge alt">KHTML · QT 6</span>
             <span class="badge alt">%1</span>
-            <span class="badge alt">ZERO GECKO / WEBKIT / CHROMIUM</span>
+            <span class="badge alt">CSS GRID · FLEXBOX · VAR() · CALC()</span>
+            <span class="badge alt">WEBEXTENSIONS MV2/MV3</span>
         </div>
-        <h1>Neo Nexus</h1>
-        <p class="lead">Independent open-source C++17 browser engine continuing KHTML with modern ES2023+ JavaScript (QuickJS-ng).</p>
+        <h1>Hooda Browser</h1>
+        <p class="lead">Fast, independent open-source C++17 browser continuing KHTML with modern CSS layout and ES2023+ JavaScript (QuickJS-ng).</p>
         <div class="search-panel">
             <form action="https://html.duckduckgo.com/html/" method="get">
                 <input type="text" name="q" placeholder="Search the web with DuckDuckGo..." />
@@ -243,7 +250,7 @@ table.grid th {
             console.log(`Dashboard button clicked (${clicks})`);
         });
     }
-    console.info('Neo Nexus dashboard initialized with NexusJS ES2023+');
+    console.info('Hooda dashboard initialized with NexusJS ES2023+');
 })();
 </script>
 </body>
@@ -776,6 +783,35 @@ BrowserWindow::BrowserWindow(const QUrl &initialUrl, QWidget *parent) : QMainWin
             this, &BrowserWindow::applySettingsToTabs);
     connect(&BrowserSettings::instance(), &BrowserSettings::bookmarksChanged,
             this, &BrowserWindow::rebuildBookmarksBar);
+    connect(&Hooda::ExtensionManager::instance(), &Hooda::ExtensionManager::extensionsChanged,
+            this, &BrowserWindow::rebuildExtensionsBar);
+
+    Hooda::ExtensionManager::instance().setTabCallbacks(
+        [this]() -> QJsonArray {
+            QJsonArray arr;
+            const int cur = m_tabs ? m_tabs->currentIndex() : -1;
+            for (int i = 0; i < m_entries.size(); ++i) {
+                QJsonObject t;
+                t.insert(QStringLiteral("id"), i + 1);
+                t.insert(QStringLiteral("index"), i);
+                t.insert(QStringLiteral("active"), i == cur);
+                t.insert(QStringLiteral("title"), m_tabs ? m_tabs->tabText(i) : QString());
+                QString urlStr;
+                if (m_entries[i].part) {
+                    urlStr = m_entries[i].part->url().toString();
+                } else if (m_entries[i].settingsPage) {
+                    urlStr = QStringLiteral("about:settings");
+                }
+                t.insert(QStringLiteral("url"), urlStr);
+                arr.append(t);
+            }
+            return arr;
+        },
+        [this](const QString &urlStr) {
+            createTab(BrowserSettings::instance().resolveAddressInput(urlStr));
+        }
+    );
+    rebuildExtensionsBar();
     connect(&NeoNexus::JS::ConsoleHub::instance(), &NeoNexus::JS::ConsoleHub::messageLogged,
             this, [this](KHTMLPart *senderPart, const QString &level, const QString &msg) {
         if (!senderPart || senderPart == currentPart()) {
@@ -795,7 +831,7 @@ BrowserWindow::BrowserWindow(const QUrl &initialUrl, QWidget *parent) : QMainWin
 }
 
 void BrowserWindow::setupUi() {
-    setWindowTitle(QStringLiteral("Neo Nexus"));
+    setWindowTitle(QStringLiteral("Hooda"));
     resize(1240, 840);
 
     auto *central = new QWidget(this);
@@ -857,6 +893,12 @@ void BrowserWindow::setupUi() {
 
     navLay->addWidget(omnibox, 1);
 
+    m_extensionsBar = new QWidget(m_navBar);
+    auto *extLay = new QHBoxLayout(m_extensionsBar);
+    extLay->setContentsMargins(0, 0, 0, 0);
+    extLay->setSpacing(4);
+    navLay->addWidget(m_extensionsBar);
+
     m_devToolsBtn = new QPushButton(QStringLiteral(">_ DevTools"), m_navBar);
     m_devToolsBtn->setObjectName(QStringLiteral("ActionBtn"));
     m_devToolsBtn->setToolTip(QStringLiteral("Toggle NexusJS Console & Source Inspector (Cmd+Option+I)"));
@@ -909,10 +951,10 @@ void BrowserWindow::setupUi() {
     m_progress->setRange(0, 100);
     m_progress->setVisible(false);
     statusBar()->addPermanentWidget(m_progress);
-    statusBar()->showMessage(QStringLiteral("Neo Nexus 0.2 · NexusJS ES2023+ ready"));
+    statusBar()->showMessage(QStringLiteral("Hooda 0.3 · CSS Grid / Flexbox / Visual Pack · WebExtensions · NexusJS ES2023+ ready"));
 
     // DevTools Drawer (Console REPL + Page Source)
-    m_devToolsDock = new QDockWidget(QStringLiteral("Neo Nexus DevTools"), this);
+    m_devToolsDock = new QDockWidget(QStringLiteral("Hooda DevTools"), this);
     m_devToolsTabs = new QTabWidget(m_devToolsDock);
 
     auto *consoleTab = new QWidget(m_devToolsTabs);
@@ -1013,7 +1055,10 @@ void BrowserWindow::rebuildBookmarksBar() {
     auto *lay = qobject_cast<QHBoxLayout *>(m_bookmarksBar->layout());
     if (!lay) return;
     while (QLayoutItem *item = lay->takeAt(0)) {
-        if (item->widget()) item->widget()->deleteLater();
+        if (item->widget()) {
+            item->widget()->hide();
+            item->widget()->deleteLater();
+        }
         delete item;
     }
 
@@ -1031,16 +1076,104 @@ void BrowserWindow::rebuildBookmarksBar() {
     lay->addStretch();
 }
 
-void BrowserWindow::openSettingsTab() {
+void BrowserWindow::rebuildExtensionsBar() {
+    if (!m_extensionsBar) return;
+    auto *lay = qobject_cast<QHBoxLayout *>(m_extensionsBar->layout());
+    if (!lay) return;
+    while (QLayoutItem *item = lay->takeAt(0)) {
+        if (item->widget()) {
+            item->widget()->hide();
+            item->widget()->deleteLater();
+        }
+        delete item;
+    }
+
+    const auto exts = Hooda::ExtensionManager::instance().extensions();
+    for (const auto &ext : exts) {
+        if (!ext.enabled) continue;
+        auto *btn = new QPushButton(m_extensionsBar);
+        btn->setObjectName(QStringLiteral("ActionBtn"));
+        btn->setCursor(Qt::PointingHandCursor);
+        btn->setToolTip(QStringLiteral("%1 (%2) — Click to open extension popup")
+                            .arg(ext.actionTitle.isEmpty() ? ext.name : ext.actionTitle, ext.version));
+
+        bool iconLoaded = false;
+        if (!ext.actionIcon.isEmpty()) {
+            const QString iconPath = QDir(ext.rootPath).filePath(ext.actionIcon);
+            if (QFileInfo::exists(iconPath)) {
+                QIcon ic(iconPath);
+                if (!ic.isNull()) {
+                    btn->setIcon(ic);
+                    btn->setIconSize(QSize(16, 16));
+                    iconLoaded = true;
+                }
+            }
+        }
+        if (!iconLoaded) {
+            btn->setText(ext.name.left(2).toUpper());
+        }
+        const QString extId = ext.id;
+        connect(btn, &QPushButton::clicked, this, [this, extId, btn]() {
+            openExtensionPopup(extId, btn);
+        });
+        lay->addWidget(btn);
+    }
+
+    auto *mgrBtn = new QPushButton(QStringLiteral("🧩"), m_extensionsBar);
+    mgrBtn->setObjectName(QStringLiteral("NavBtn"));
+    mgrBtn->setToolTip(QStringLiteral("Manage Extensions (Chrome .crx / Firefox .xpi / Unpacked)"));
+    mgrBtn->setCursor(Qt::PointingHandCursor);
+    connect(mgrBtn, &QPushButton::clicked, this, [this]() {
+        openSettingsTab(6); // Extensions section in about:settings
+    });
+    lay->addWidget(mgrBtn);
+}
+
+void BrowserWindow::openExtensionPopup(const QString &extId, QWidget *anchor) {
+    const auto *ext = Hooda::ExtensionManager::instance().findById(extId);
+    if (!ext) return;
+
+    auto *dlg = new QDialog(this, Qt::Popup | Qt::FramelessWindowHint);
+    dlg->setAttribute(Qt::WA_DeleteOnClose);
+    dlg->resize(360, 440);
+
+    auto *lay = new QVBoxLayout(dlg);
+    lay->setContentsMargins(1, 1, 1, 1);
+
+    auto *popupPart = new KHTMLPart(dlg, dlg);
+    popupPart->setJScriptEnabled(true);
+    popupPart->setAutoloadImages(true);
+    lay->addWidget(popupPart->widget());
+
+    QUrl baseUrl;
+    const QString html = Hooda::ExtensionManager::instance().buildPopupDocumentHtml(extId, &baseUrl);
+    popupPart->begin(baseUrl);
+    popupPart->write(html);
+    popupPart->end();
+
+    if (anchor) {
+        QPoint pos = anchor->mapToGlobal(QPoint(anchor->width() - dlg->width(), anchor->height() + 4));
+        dlg->move(pos);
+    }
+    dlg->show();
+}
+
+void BrowserWindow::openSettingsTab(int sectionIndex) {
     // Reuse existing about:settings tab if already open
     for (int i = 0; i < m_entries.size(); ++i) {
         if (m_entries[i].settingsPage) {
             m_tabs->setCurrentIndex(i);
+            if (sectionIndex >= 0) {
+                m_entries[i].settingsPage->selectSection(sectionIndex);
+            }
             return;
         }
     }
 
     auto *page = new SettingsPage(m_tabs);
+    if (sectionIndex >= 0) {
+        page->selectSection(sectionIndex);
+    }
     connect(page, &SettingsPage::openUrlRequested, this, [this](const QString &url) {
         createTab(BrowserSettings::instance().resolveAddressInput(url));
     });
@@ -1083,9 +1216,9 @@ KHTMLPart *BrowserWindow::createTab(const QUrl &url) {
     connect(part, &KParts::Part::setWindowCaption, this, [this, part](const QString &caption) {
         int i = m_tabs->indexOf(part->widget());
         if (i >= 0) {
-            m_tabs->setTabText(i, caption.isEmpty() ? QStringLiteral("Neo Nexus") : caption.left(28));
+            m_tabs->setTabText(i, caption.isEmpty() ? QStringLiteral("Hooda") : caption.left(28));
             if (i == m_tabs->currentIndex()) {
-                setWindowTitle(caption.isEmpty() ? QStringLiteral("Neo Nexus") : caption + QStringLiteral(" — Neo Nexus"));
+                setWindowTitle(caption.isEmpty() ? QStringLiteral("Hooda") : caption + QStringLiteral(" — Hooda"));
             }
         }
     });
@@ -1128,8 +1261,11 @@ KHTMLPart *BrowserWindow::createTab(const QUrl &url) {
 
     connect(part, QOverload<>::of(&KParts::ReadOnlyPart::completed), this, [this, part]() {
         m_progress->setVisible(false);
+        const QUrl actualUrl = part->url();
+        if (actualUrl.isValid() && !actualUrl.isEmpty()) {
+            Hooda::ExtensionManager::instance().injectIntoPart(part, actualUrl);
+        }
         if (part == currentPart()) {
-            const QUrl actualUrl = part->url();
             if (actualUrl.isValid() && !actualUrl.isEmpty()) {
                 m_urlBar->setText(actualUrl.toString() == QLatin1String("about:blank") ? QString() : actualUrl.toString());
                 updateSecurityAndBookmarkBadges(actualUrl);
@@ -1156,7 +1292,7 @@ KHTMLPart *BrowserWindow::createTab(const QUrl &url) {
 void BrowserWindow::loadUrlInPart(KHTMLPart *part, const QUrl &url) {
     if (!part) return;
     const QString s = url.toString();
-    if (s == QLatin1String("about:neonexus")) {
+    if (s == QLatin1String("about:hooda") || s == QLatin1String("about:neonexus")) {
         part->browserExtension()->setBrowserArguments(KParts::BrowserArguments());
         loadWelcomePage(part);
     } else if (s == QLatin1String("about:blank")) {
@@ -1169,7 +1305,7 @@ void BrowserWindow::loadUrlInPart(KHTMLPart *part, const QUrl &url) {
 
 void BrowserWindow::loadWelcomePage(KHTMLPart *part) {
     if (!part) return;
-    part->begin(QUrl(QStringLiteral("about:neonexus")));
+    part->begin(QUrl(QStringLiteral("about:hooda")));
     part->write(welcomeHtml());
     part->end();
 }
@@ -1232,7 +1368,7 @@ void BrowserWindow::onTabChanged(int index) {
         QUrl url;
         if (e.settingsPage) {
             url = QUrl(QStringLiteral("about:settings"));
-            setWindowTitle(QStringLiteral("Settings — Neo Nexus"));
+            setWindowTitle(QStringLiteral("Settings — Hooda"));
         } else if (e.historyIndex >= 0 && e.historyIndex < e.history.size()) {
             url = e.history[e.historyIndex];
         } else if (e.part) {
@@ -1390,7 +1526,7 @@ void BrowserWindow::updateSecurityAndBookmarkBadges(const QUrl &url) {
             m_protoBadge->setToolTip(QStringLiteral("Secure HTTPS connection"));
         } else if (scheme == QLatin1String("about")) {
             m_protoBadge->setText(QStringLiteral("⚡"));
-            m_protoBadge->setToolTip(QStringLiteral("Neo Nexus internal page"));
+            m_protoBadge->setToolTip(QStringLiteral("Hooda internal page"));
         } else {
             m_protoBadge->setText(QStringLiteral("🌐"));
             m_protoBadge->setToolTip(url.scheme());

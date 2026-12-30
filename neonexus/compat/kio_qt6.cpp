@@ -1,4 +1,5 @@
 #include "kio/jobclasses.h"
+#include <ExtensionManager.h>
 
 #include <QFile>
 #include <QMimeDatabase>
@@ -58,12 +59,20 @@ void TransferJob::beginRequest() {
         return;
     }
 
+    // Hooda WebExtensions declarativeNetRequest / ad-block hook
+    if (Hooda::ExtensionManager::instance().shouldBlockUrl(m_url)) {
+        setError(ERR_ABORTED);
+        setErrorText(QStringLiteral("Blocked by Hooda extension"));
+        emitResult();
+        return;
+    }
+
     QNetworkRequest req(m_url);
     req.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
                      QNetworkRequest::NoLessSafeRedirectPolicy);
     req.setHeader(QNetworkRequest::UserAgentHeader,
-                  QStringLiteral("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) NeoNexus/0.1"));
-    req.setRawHeader("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/png,image/jpeg,image/gif,*/*;q=0.8");
+                  QStringLiteral("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Hooda/0.3"));
+    req.setRawHeader("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,image/png,image/jpeg,image/gif,*/*;q=0.8");
     req.setRawHeader("Accept-Language", "en-US,en;q=0.9");
 
     const QString customHeaders = m_outgoingMetaData.value(QStringLiteral("customHTTPHeader"));

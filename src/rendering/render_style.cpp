@@ -130,6 +130,7 @@ BackgroundLayer::BackgroundLayer(const BackgroundLayer &o)
     m_bgOrigin = o.m_bgOrigin;
     m_bgRepeat = o.m_bgRepeat;
     m_backgroundSize = o.m_backgroundSize;
+    m_gradient = o.m_gradient;
     m_imageSet = o.m_imageSet;
     m_attachmentSet = o.m_attachmentSet;
     m_clipSet = o.m_clipSet;
@@ -160,6 +161,7 @@ BackgroundLayer &BackgroundLayer::operator=(const BackgroundLayer &o)
     m_bgOrigin = o.m_bgOrigin;
     m_bgRepeat = o.m_bgRepeat;
     m_backgroundSize = o.m_backgroundSize;
+    m_gradient = o.m_gradient;
 
     m_imageSet = o.m_imageSet;
     m_attachmentSet = o.m_attachmentSet;
@@ -176,7 +178,7 @@ bool BackgroundLayer::operator==(const BackgroundLayer &o) const
 {
     return m_image == o.m_image && m_xPosition == o.m_xPosition && m_yPosition == o.m_yPosition &&
            m_bgAttachment == o.m_bgAttachment && m_bgClip == o.m_bgClip && m_bgOrigin == o.m_bgOrigin &&
-           m_bgRepeat == o.m_bgRepeat && m_backgroundSize == o.m_backgroundSize &&
+           m_bgRepeat == o.m_bgRepeat && m_backgroundSize == o.m_backgroundSize && m_gradient == o.m_gradient &&
            m_imageSet == o.m_imageSet && m_attachmentSet == o.m_attachmentSet && m_repeatSet == o.m_repeatSet &&
            m_xPosSet == o.m_xPosSet && m_yPosSet == o.m_yPosSet && m_backgroundSizeSet == o.m_backgroundSizeSet &&
            ((m_next && o.m_next) ? *m_next == *o.m_next : m_next == o.m_next);
@@ -450,6 +452,158 @@ bool BorderRadiusData::hasBorderRadius() const
            bottomLeft.hasBorderRadius() || topLeft.hasBorderRadius();
 }
 
+StyleFlexibleBoxData::StyleFlexibleBoxData()
+    : Shared<StyleFlexibleBoxData>(),
+      flexGrow(RenderStyle::initialFlexGrow()),
+      flexShrink(RenderStyle::initialFlexShrink()),
+      flexBasis(RenderStyle::initialFlexBasis()),
+      order(RenderStyle::initialOrder()),
+      rowGap(RenderStyle::initialGap()),
+      columnGap(RenderStyle::initialGap()),
+      flexDirection(RenderStyle::initialFlexDirection()),
+      flexWrap(RenderStyle::initialFlexWrap()),
+      justifyContent(RenderStyle::initialJustifyContent()),
+      alignItems(RenderStyle::initialAlignItems()),
+      alignSelf(RenderStyle::initialAlignSelf()),
+      alignContent(RenderStyle::initialAlignContent())
+{
+}
+
+StyleFlexibleBoxData::StyleFlexibleBoxData(const StyleFlexibleBoxData &o)
+    : Shared<StyleFlexibleBoxData>(),
+      flexGrow(o.flexGrow),
+      flexShrink(o.flexShrink),
+      flexBasis(o.flexBasis),
+      order(o.order),
+      rowGap(o.rowGap),
+      columnGap(o.columnGap),
+      flexDirection(o.flexDirection),
+      flexWrap(o.flexWrap),
+      justifyContent(o.justifyContent),
+      alignItems(o.alignItems),
+      alignSelf(o.alignSelf),
+      alignContent(o.alignContent)
+{
+}
+
+bool StyleFlexibleBoxData::operator==(const StyleFlexibleBoxData &o) const
+{
+    return flexGrow == o.flexGrow &&
+           flexShrink == o.flexShrink &&
+           flexBasis == o.flexBasis &&
+           order == o.order &&
+           rowGap == o.rowGap &&
+           columnGap == o.columnGap &&
+           flexDirection == o.flexDirection &&
+           flexWrap == o.flexWrap &&
+           justifyContent == o.justifyContent &&
+           alignItems == o.alignItems &&
+           alignSelf == o.alignSelf &&
+           alignContent == o.alignContent;
+}
+
+StyleGridData::StyleGridData()
+    : Shared<StyleGridData>()
+{
+}
+
+StyleGridData::StyleGridData(const StyleGridData &o)
+    : Shared<StyleGridData>(),
+      templateColumns(o.templateColumns),
+      templateRows(o.templateRows),
+      autoRepeatColumns(o.autoRepeatColumns),
+      autoFitColumns(o.autoFitColumns),
+      autoRepeatColumnTrack(o.autoRepeatColumnTrack),
+      autoColumns(o.autoColumns),
+      autoRows(o.autoRows),
+      autoFlow(o.autoFlow),
+      colStart(o.colStart),
+      colEnd(o.colEnd),
+      colSpan(o.colSpan),
+      rowStart(o.rowStart),
+      rowEnd(o.rowEnd),
+      rowSpan(o.rowSpan),
+      justifyItems(o.justifyItems),
+      justifySelf(o.justifySelf)
+{
+}
+
+bool StyleGridData::operator==(const StyleGridData &o) const
+{
+    return templateColumns == o.templateColumns &&
+           templateRows == o.templateRows &&
+           autoRepeatColumns == o.autoRepeatColumns &&
+           autoFitColumns == o.autoFitColumns &&
+           autoRepeatColumnTrack == o.autoRepeatColumnTrack &&
+           autoColumns == o.autoColumns &&
+           autoRows == o.autoRows &&
+           autoFlow == o.autoFlow &&
+           colStart == o.colStart &&
+           colEnd == o.colEnd &&
+           colSpan == o.colSpan &&
+           rowStart == o.rowStart &&
+           rowEnd == o.rowEnd &&
+           rowSpan == o.rowSpan &&
+           justifyItems == o.justifyItems &&
+           justifySelf == o.justifySelf;
+}
+
+BoxShadowData::BoxShadowData(const BoxShadowData &o)
+    : x(o.x), y(o.y), blur(o.blur), spread(o.spread), color(o.color), inset(o.inset)
+{
+    next = o.next ? new BoxShadowData(*o.next) : nullptr;
+}
+
+bool BoxShadowData::operator==(const BoxShadowData &o) const
+{
+    if (x != o.x || y != o.y || blur != o.blur || spread != o.spread || color != o.color || inset != o.inset) {
+        return false;
+    }
+    if (!next && !o.next) return true;
+    if (!next || !o.next) return false;
+    return *next == *o.next;
+}
+
+StyleVisualExtrasData::StyleVisualExtrasData()
+    : Shared<StyleVisualExtrasData>(),
+      boxShadow(nullptr),
+      objectFit(OF_FILL),
+      objectPosX(50.0, Percent),
+      objectPosY(50.0, Percent),
+      transformOriginX(50.0, Percent),
+      transformOriginY(50.0, Percent)
+{
+}
+
+StyleVisualExtrasData::StyleVisualExtrasData(const StyleVisualExtrasData &o)
+    : Shared<StyleVisualExtrasData>(),
+      boxShadow(o.boxShadow ? new BoxShadowData(*o.boxShadow) : nullptr),
+      objectFit(o.objectFit),
+      objectPosX(o.objectPosX),
+      objectPosY(o.objectPosY),
+      transforms(o.transforms),
+      transformOriginX(o.transformOriginX),
+      transformOriginY(o.transformOriginY)
+{
+}
+
+StyleVisualExtrasData::~StyleVisualExtrasData()
+{
+    delete boxShadow;
+}
+
+bool StyleVisualExtrasData::operator==(const StyleVisualExtrasData &o) const
+{
+    bool shadowEq = (!boxShadow && !o.boxShadow) || (boxShadow && o.boxShadow && *boxShadow == *o.boxShadow);
+    return shadowEq &&
+           objectFit == o.objectFit &&
+           objectPosX == o.objectPosX &&
+           objectPosY == o.objectPosY &&
+           transforms == o.transforms &&
+           transformOriginX == o.transformOriginX &&
+           transformOriginY == o.transformOriginY;
+}
+
 StyleCSS3NonInheritedData::StyleCSS3NonInheritedData()
     : Shared<StyleCSS3NonInheritedData>()
     , opacity(RenderStyle::initialOpacity())
@@ -459,9 +613,9 @@ StyleCSS3NonInheritedData::StyleCSS3NonInheritedData()
 StyleCSS3NonInheritedData::StyleCSS3NonInheritedData(const StyleCSS3NonInheritedData &o)
     : Shared<StyleCSS3NonInheritedData>(),
       opacity(o.opacity),
-#ifdef APPLE_CHANGES
       flexibleBox(o.flexibleBox),
-#endif
+      grid(o.grid),
+      visualExtras(o.visualExtras),
       marquee(o.marquee),
       borderRadius(o.borderRadius)
 {
@@ -471,9 +625,9 @@ bool StyleCSS3NonInheritedData::operator==(const StyleCSS3NonInheritedData &o) c
 {
     return
         opacity == o.opacity &&
-#ifdef APPLE_CHANGES
         flexibleBox == o.flexibleBox &&
-#endif
+        grid == o.grid &&
+        visualExtras == o.visualExtras &&
         marquee == o.marquee &&
         borderRadius == o.borderRadius;
 }
@@ -488,7 +642,8 @@ StyleCSS3InheritedData::StyleCSS3InheritedData()
 }
 
 StyleCSS3InheritedData::StyleCSS3InheritedData(const StyleCSS3InheritedData &o)
-    : Shared<StyleCSS3InheritedData>()
+    : Shared<StyleCSS3InheritedData>(),
+      customProperties(o.customProperties)
 {
     textShadow = o.textShadow ? new ShadowData(*o.textShadow) : nullptr;
     wordWrap = o.wordWrap;
@@ -505,7 +660,8 @@ StyleCSS3InheritedData::~StyleCSS3InheritedData()
 
 bool StyleCSS3InheritedData::operator==(const StyleCSS3InheritedData &o) const
 {
-    return shadowDataEquivalent(o) && (wordWrap == o.wordWrap)
+    return shadowDataEquivalent(o) && (wordWrap == o.wordWrap) &&
+           (customProperties == o.customProperties)
 #ifdef APPLE_CHANGES
            && (userModify == o.userModify) && (textSizeAdjust == o.textSizeAdjust)
 #endif
@@ -615,12 +771,13 @@ RenderStyle::RenderStyle(bool)
     surround.init();
     generated.init();
     css3NonInheritedData.init();
-#ifdef APPLE_CHANGES    // ### yet to be merged
     css3NonInheritedData.access()->flexibleBox.init();
-#endif
+    css3NonInheritedData.access()->grid.init();
+    css3NonInheritedData.access()->visualExtras.init();
     css3NonInheritedData.access()->marquee.init();
     css3NonInheritedData.access()->borderRadius.init();
     css3InheritedData.init();
+    css3InheritedData.access()->customProperties.init();
     inherited.init();
 
     m_svgStyle.init();
@@ -882,7 +1039,9 @@ RenderStyle::Diff RenderStyle::diff(const RenderStyle *other) const
             !(inherited->border_vspacing == other->inherited->border_vspacing) ||
             !(inherited_flags.f._visuallyOrdered == other->inherited_flags.f._visuallyOrdered) ||
             !(inherited_flags.f._htmlHacks == other->inherited_flags.f._htmlHacks) ||
-            !(noninherited_flags.f._textOverflow == other->noninherited_flags.f._textOverflow)) {
+            !(noninherited_flags.f._textOverflow == other->noninherited_flags.f._textOverflow) ||
+            !(css3NonInheritedData->flexibleBox == other->css3NonInheritedData->flexibleBox) ||
+            !(css3NonInheritedData->grid == other->css3NonInheritedData->grid)) {
         return CbLayout;
     }
 
@@ -971,6 +1130,7 @@ RenderStyle::Diff RenderStyle::diff(const RenderStyle *other) const
             visual->textDecoration != other->visual->textDecoration ||
             *background.get() != *other->background.get() ||
             css3NonInheritedData->opacity != other->css3NonInheritedData->opacity ||
+            !(css3NonInheritedData->visualExtras == other->css3NonInheritedData->visualExtras) ||
             !css3InheritedData->shadowDataEquivalent(*other->css3InheritedData.get())
        ) {
         return Visible;
@@ -1009,6 +1169,25 @@ void RenderStyle::cleanup()
 void RenderStyle::setPaletteColor(QPalette::ColorGroup g, QPalette::ColorRole r, const QColor &c)
 {
     visual.access()->palette.setColor(g, r, c);
+}
+
+void RenderStyle::setBoxShadow(BoxShadowData *val, bool add)
+{
+    StyleVisualExtrasData *ve = css3NonInheritedData.access()->visualExtras.access();
+    if (!add) {
+        delete ve->boxShadow;
+        ve->boxShadow = val;
+        return;
+    }
+    if (!ve->boxShadow) {
+        ve->boxShadow = val;
+        return;
+    }
+    BoxShadowData *tail = ve->boxShadow;
+    while (tail->next) {
+        tail = tail->next;
+    }
+    tail->next = val;
 }
 
 void RenderStyle::adjustBackgroundLayers()

@@ -727,6 +727,14 @@ CSSValueImpl *RenderStyleDeclarationImpl::getPropertyCSSValue(int propertyID) co
             return new CSSPrimitiveValueImpl(CSS_VAL_TABLE_CELL);
         case TABLE_CAPTION:
             return new CSSPrimitiveValueImpl(CSS_VAL_TABLE_CAPTION);
+        case FLEX:
+            return new CSSPrimitiveValueImpl(CSS_VAL_FLEX);
+        case INLINE_FLEX:
+            return new CSSPrimitiveValueImpl(CSS_VAL_INLINE_FLEX);
+        case GRID:
+            return new CSSPrimitiveValueImpl(CSS_VAL_GRID);
+        case INLINE_GRID:
+            return new CSSPrimitiveValueImpl(CSS_VAL_INLINE_GRID);
         case NONE:
             return new CSSPrimitiveValueImpl(CSS_VAL_NONE);
         }
@@ -1269,6 +1277,77 @@ CSSValueImpl *RenderStyleDeclarationImpl::getPropertyCSSValue(int propertyID) co
             return new CSSPrimitiveValueImpl(CSS_VAL_CLIP);
         }
         break;
+    case CSS_PROP_FLEX_DIRECTION:
+        switch (style->flexDirection()) {
+        case FLEX_ROW:            return new CSSPrimitiveValueImpl(CSS_VAL_ROW);
+        case FLEX_ROW_REVERSE:    return new CSSPrimitiveValueImpl(CSS_VAL_ROW_REVERSE);
+        case FLEX_COLUMN:         return new CSSPrimitiveValueImpl(CSS_VAL_COLUMN);
+        case FLEX_COLUMN_REVERSE: return new CSSPrimitiveValueImpl(CSS_VAL_COLUMN_REVERSE);
+        }
+        break;
+    case CSS_PROP_FLEX_WRAP:
+        switch (style->flexWrap()) {
+        case FLEX_NOWRAP:       return new CSSPrimitiveValueImpl(CSS_VAL_NOWRAP);
+        case FLEX_WRAP:         return new CSSPrimitiveValueImpl(CSS_VAL_WRAP);
+        case FLEX_WRAP_REVERSE: return new CSSPrimitiveValueImpl(CSS_VAL_WRAP_REVERSE);
+        }
+        break;
+    case CSS_PROP_JUSTIFY_CONTENT:
+        switch (style->justifyContent()) {
+        case JC_FLEX_START:    return new CSSPrimitiveValueImpl(CSS_VAL_FLEX_START);
+        case JC_FLEX_END:      return new CSSPrimitiveValueImpl(CSS_VAL_FLEX_END);
+        case JC_CENTER:        return new CSSPrimitiveValueImpl(CSS_VAL_CENTER);
+        case JC_SPACE_BETWEEN: return new CSSPrimitiveValueImpl(CSS_VAL_SPACE_BETWEEN);
+        case JC_SPACE_AROUND:  return new CSSPrimitiveValueImpl(CSS_VAL_SPACE_AROUND);
+        case JC_SPACE_EVENLY:  return new CSSPrimitiveValueImpl(CSS_VAL_SPACE_EVENLY);
+        }
+        break;
+    case CSS_PROP_ALIGN_ITEMS:
+        switch (style->alignItems()) {
+        case AI_STRETCH:    return new CSSPrimitiveValueImpl(CSS_VAL_STRETCH);
+        case AI_FLEX_START: return new CSSPrimitiveValueImpl(CSS_VAL_FLEX_START);
+        case AI_FLEX_END:   return new CSSPrimitiveValueImpl(CSS_VAL_FLEX_END);
+        case AI_CENTER:     return new CSSPrimitiveValueImpl(CSS_VAL_CENTER);
+        case AI_BASELINE:   return new CSSPrimitiveValueImpl(CSS_VAL_BASELINE);
+        case AI_AUTO:       return new CSSPrimitiveValueImpl(CSS_VAL_AUTO);
+        }
+        break;
+    case CSS_PROP_ALIGN_SELF:
+        switch (style->alignSelf()) {
+        case AI_AUTO:       return new CSSPrimitiveValueImpl(CSS_VAL_AUTO);
+        case AI_STRETCH:    return new CSSPrimitiveValueImpl(CSS_VAL_STRETCH);
+        case AI_FLEX_START: return new CSSPrimitiveValueImpl(CSS_VAL_FLEX_START);
+        case AI_FLEX_END:   return new CSSPrimitiveValueImpl(CSS_VAL_FLEX_END);
+        case AI_CENTER:     return new CSSPrimitiveValueImpl(CSS_VAL_CENTER);
+        case AI_BASELINE:   return new CSSPrimitiveValueImpl(CSS_VAL_BASELINE);
+        }
+        break;
+    case CSS_PROP_ALIGN_CONTENT:
+        switch (style->alignContent()) {
+        case AC_STRETCH:       return new CSSPrimitiveValueImpl(CSS_VAL_STRETCH);
+        case AC_FLEX_START:    return new CSSPrimitiveValueImpl(CSS_VAL_FLEX_START);
+        case AC_FLEX_END:      return new CSSPrimitiveValueImpl(CSS_VAL_FLEX_END);
+        case AC_CENTER:        return new CSSPrimitiveValueImpl(CSS_VAL_CENTER);
+        case AC_SPACE_BETWEEN: return new CSSPrimitiveValueImpl(CSS_VAL_SPACE_BETWEEN);
+        case AC_SPACE_AROUND:  return new CSSPrimitiveValueImpl(CSS_VAL_SPACE_AROUND);
+        case AC_SPACE_EVENLY:  return new CSSPrimitiveValueImpl(CSS_VAL_SPACE_EVENLY);
+        }
+        break;
+    case CSS_PROP_FLEX_GROW:
+        return new CSSPrimitiveValueImpl(style->flexGrow(), CSSPrimitiveValue::CSS_NUMBER);
+    case CSS_PROP_FLEX_SHRINK:
+        return new CSSPrimitiveValueImpl(style->flexShrink(), CSSPrimitiveValue::CSS_NUMBER);
+    case CSS_PROP_FLEX_BASIS:
+        if (style->flexBasis().isAuto()) {
+            return new CSSPrimitiveValueImpl(CSS_VAL_AUTO);
+        }
+        return valueForLength2(style->flexBasis());
+    case CSS_PROP_ORDER:
+        return new CSSPrimitiveValueImpl(style->order(), CSSPrimitiveValue::CSS_NUMBER);
+    case CSS_PROP_ROW_GAP:
+        return valueForLength2(style->rowGap());
+    case CSS_PROP_COLUMN_GAP:
+        return valueForLength2(style->columnGap());
     default:
         qCWarning(KHTML_LOG) << "Unhandled property:" << getPropertyName(propertyID);
         //Q_ASSERT( 0 );
@@ -1288,6 +1367,26 @@ DOMString RenderStyleDeclarationImpl::getPropertyValue(int propertyID) const
         return val;
     }
     return "";
+}
+
+DOMString RenderStyleDeclarationImpl::getPropertyValue(const DOMString &propertyName) const
+{
+    QString qname = propertyName.string();
+    if (qname.startsWith(QLatin1String("--"))) {
+        NodeImpl *node = m_node.get();
+        if (!node) {
+            return DOMString();
+        }
+        if (DocumentImpl *docimpl = node->document()) {
+            docimpl->updateLayout();
+        }
+        RenderStyle *style = node->computedStyle();
+        if (!style || !style->hasCustomProperty(qname)) {
+            return DOMString();
+        }
+        return DOMString(style->customProperty(qname));
+    }
+    return CSSStyleDeclarationImpl::getPropertyValue(propertyName);
 }
 
 bool RenderStyleDeclarationImpl::getPropertyPriority(int) const

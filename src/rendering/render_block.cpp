@@ -1855,8 +1855,10 @@ void RenderBlock::paint(PaintInfo &pI, int _tx, int _ty)
     _tx += m_x;
     _ty += m_y;
 
+    const bool hasXform = style() && style()->hasTransform();
+
     // check if we need to do anything at all...
-    if (!isRoot() && !isInlineFlow() && !isRelPositioned() && !isPositioned()) {
+    if (!hasXform && !isRoot() && !isInlineFlow() && !isRelPositioned() && !isPositioned()) {
         int h = m_overflowHeight;
         int yPos = _ty;
         if (m_floatingObjects && floatBottom() > h) {
@@ -1871,7 +1873,16 @@ void RenderBlock::paint(PaintInfo &pI, int _tx, int _ty)
         }
     }
 
+    if (hasXform) {
+        pI.p->save();
+        applyStyleTransform(pI.p, _tx, _ty);
+    }
+
     paintObject(pI, _tx, _ty);
+
+    if (hasXform) {
+        pI.p->restore();
+    }
 }
 
 void RenderBlock::paintObject(PaintInfo &pI, int _tx, int _ty, bool shouldPaintOutline)

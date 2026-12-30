@@ -19,6 +19,8 @@ class SettingsPage : public QWidget {
 public:
     explicit SettingsPage(QWidget *parent = nullptr);
     void refreshBookmarksList();
+    void refreshExtensionsList();
+    void selectSection(int index);
 
 Q_SIGNALS:
     void openUrlRequested(const QString &url);
@@ -30,6 +32,7 @@ private:
     QWidget *buildEngineSection();
     QWidget *buildPrivacySection();
     QWidget *buildBookmarksSection();
+    QWidget *buildExtensionsSection();
     QWidget *buildAboutSection();
 
     void syncFromSettings();
@@ -69,6 +72,10 @@ private:
 
     // Bookmarks
     QListWidget *m_bookmarksList = nullptr;
+
+    // Extensions
+    QListWidget *m_extensionsList = nullptr;
+    QLabel *m_extensionsStatus = nullptr;
 };
 
 } // namespace NeoNexus

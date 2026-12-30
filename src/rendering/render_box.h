@@ -121,6 +121,26 @@ public:
     void setWidth(int width) override;
     void setHeight(int height) override;
 
+    // Flex / Grid layout override sizes (border-box px; -1 means unset)
+    bool hasOverrideWidth() const { return m_overrideWidth >= 0; }
+    bool hasOverrideHeight() const { return m_overrideHeight >= 0; }
+    int overrideWidth() const { return m_overrideWidth; }
+    int overrideHeight() const { return m_overrideHeight; }
+    void setOverrideWidth(int w) { m_overrideWidth = w; }
+    void setOverrideHeight(int h) { m_overrideHeight = h; }
+    void clearOverrideWidth() { m_overrideWidth = -1; }
+    void clearOverrideHeight() { m_overrideHeight = -1; }
+    void clearOverrideSize() { m_overrideWidth = -1; m_overrideHeight = -1; }
+
+    void setMarginLeft(short m) { m_marginLeft = m; }
+    void setMarginRight(short m) { m_marginRight = m; }
+    void setMarginTop(short m) { m_marginTop = m; }
+    void setMarginBottom(short m) { m_marginBottom = m; }
+
+    // Modern CSS visual helpers (CSS Transform & Box-Shadow)
+    void applyStyleTransform(QPainter *p, int _tx, int _ty) const;
+    void paintBoxShadow(QPainter *p, int _tx, int _ty, int w, int h, bool paintInset) const;
+
     void position(InlineBox *box, int from, int len, bool reverse) override;
 
     int highestPosition(bool includeOverflowInterior = true, bool includeSelf = true) const override;
@@ -248,6 +268,9 @@ protected:
 
     short m_marginLeft;
     short m_marginRight;
+
+    int m_overrideWidth;
+    int m_overrideHeight;
 
     /*
      * the minimum width the element needs, to be able to render

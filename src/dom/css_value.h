@@ -413,6 +413,7 @@ public:
         CSS_DPI = 28,
         CSS_DPCM = 29,
         CSS_PAIR = 100, // We envision this being exposed as a means of getting computed style values for pairs 
+        CSS_CALC = 101,
         CSS_HTML_RELATIVE = 255
     };
 

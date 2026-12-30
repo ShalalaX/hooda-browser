@@ -1,9 +1,11 @@
 #include "NexusJSRuntime.h"
 
+#include <ExtensionManager.h>
 #include <khtml_part.h>
 #include <khtmlview.h>
 #include <kio/jobclasses.h>
 #include <css/css_valueimpl.h>
+#include <css/css_renderstyledeclarationimpl.h>
 #include <dom/dom2_events.h>
 #include <dom/html_document.h>
 #include <html/html_documentimpl.h>
@@ -18,6 +20,7 @@
 #include <QApplication>
 #include <QByteArray>
 #include <QInputDialog>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QMessageBox>
@@ -899,6 +902,16 @@ static JSValue jsNativeGetStyle(JSContext *ctx, JSValueConst, int argc, JSValueC
     return qStringToJS(ctx, decl->getPropertyValue(DOM::DOMString(prop)).string());
 }
 
+static JSValue jsNativeGetComputedStyle(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    auto *rt = rtFromCtx(ctx);
+    if (!rt || argc < 2) return qStringToJS(ctx, QString());
+    DOM::NodeImpl *n = rt->unwrapNode(argv[0]);
+    if (!n || !n->isElementNode()) return qStringToJS(ctx, QString());
+    const QString prop = jsToQString(ctx, argv[1]);
+    khtml::RenderStyleDeclarationImpl computed(n);
+    return qStringToJS(ctx, computed.getPropertyValue(DOM::DOMString(prop)).string());
+}
+
 // ---- Document Native Methods ----
 
 static JSValue jsDocGetElementById(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
@@ -1437,11 +1450,11 @@ static const char *kWebBootstrapJS = R"JS(
     };
 
     global.navigator = {
-        userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) NeoNexus/0.2',
-        appName: 'Neo Nexus',
-        appVersion: '0.2.0',
-        platform: 'MacIntel',
-        vendor: 'Neo Nexus',
+        userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Hooda/0.3',
+        appName: 'Hooda',
+        appVersion: '0.3.0',
+        platform: 'Win32',
+        vendor: 'Hooda',
         language: 'en-US',
         languages: ['en-US', 'en'],
         cookieEnabled: true,
@@ -1471,7 +1484,17 @@ static const char *kWebBootstrapJS = R"JS(
     global.queueMicrotask = (fn) => Promise.resolve().then(fn);
     global.requestAnimationFrame = (fn) => setTimeout(() => fn(performance.now()), 16);
     global.cancelAnimationFrame = (id) => clearTimeout(id);
-    global.getComputedStyle = (el) => el ? el.style : {};
+    global.getComputedStyle = (el) => {
+        if (!el) return { getPropertyValue: () => '' };
+        const camelToKebab = (s) => String(s).replace(/([A-Z])/g, '-$1').toLowerCase();
+        return new Proxy({}, {
+            get(_, prop) {
+                if (prop === 'getPropertyValue') return (p) => global.__nnGetComputedStyle(el, String(p));
+                if (typeof prop === 'symbol') return undefined;
+                return global.__nnGetComputedStyle(el, prop.startsWith('--') ? prop : camelToKebab(prop));
+            }
+        });
+    };
     global.matchMedia = (q) => ({
         matches: false, media: String(q),
         addListener() {}, removeListener() {},
@@ -1537,8 +1560,238 @@ static const char *kWebBootstrapJS = R"JS(
     global.parent = global;
     global.frames = global;
     global.devicePixelRatio = 2;
+
+    // 5. Hooda WebExtensions unified Chrome (callback) + Firefox (Promise) API factory
+    const _extListeners = new Map();
+    global.__nnCreateExtensionApi = function(extId) {
+        const makeStorageArea = () => ({
+            get(keys, cb) {
+                let reqKeys = [];
+                let defaults = null;
+                if (typeof keys === 'function') {
+                    cb = keys;
+                } else if (typeof keys === 'string') {
+                    reqKeys = [keys];
+                } else if (Array.isArray(keys)) {
+                    reqKeys = keys.map(String);
+                } else if (keys && typeof keys === 'object') {
+                    defaults = keys;
+                    reqKeys = Object.keys(keys);
+                }
+                let result = {};
+                try {
+                    result = JSON.parse(global.__nnExtStorageGet(extId, JSON.stringify(reqKeys)) || '{}');
+                } catch {}
+                if (defaults) {
+                    result = Object.assign({}, defaults, result);
+                }
+                if (typeof cb === 'function') {
+                    cb(result);
+                    return;
+                }
+                return Promise.resolve(result);
+            },
+            set(items, cb) {
+                try {
+                    global.__nnExtStorageSet(extId, JSON.stringify(items || {}));
+                } catch {}
+                if (typeof cb === 'function') {
+                    cb();
+                    return;
+                }
+                return Promise.resolve();
+            },
+            remove(keys, cb) {
+                const list = Array.isArray(keys) ? keys.map(String) : [String(keys)];
+                global.__nnExtStorageRemove(extId, JSON.stringify(list));
+                if (typeof cb === 'function') {
+                    cb();
+                    return;
+                }
+                return Promise.resolve();
+            },
+            clear(cb) {
+                global.__nnExtStorageClear(extId);
+                if (typeof cb === 'function') {
+                    cb();
+                    return;
+                }
+                return Promise.resolve();
+            }
+        });
+
+        const getListeners = () => {
+            if (!_extListeners.has(extId)) _extListeners.set(extId, []);
+            return _extListeners.get(extId);
+        };
+
+        const actionStub = {
+            setBadgeText() { return Promise.resolve(); },
+            setBadgeBackgroundColor() { return Promise.resolve(); },
+            setTitle() { return Promise.resolve(); },
+            setIcon() { return Promise.resolve(); },
+            onClicked: { addListener() {}, removeListener() {} }
+        };
+
+        return {
+            runtime: {
+                id: extId,
+                lastError: null,
+                getManifest() {
+                    try { return JSON.parse(global.__nnExtGetManifest(extId) || '{}'); } catch { return {}; }
+                },
+                getURL(relPath) {
+                    return global.__nnExtGetURL(extId, String(relPath || ''));
+                },
+                sendMessage(msg, cb) {
+                    const listeners = getListeners();
+                    let replyVal = undefined;
+                    const sendResponse = (resp) => { replyVal = resp; };
+                    for (const fn of listeners) {
+                        try {
+                            const r = fn(msg, { id: extId, url: global.__nnGetHref() }, sendResponse);
+                            if (r !== undefined && replyVal === undefined) replyVal = r;
+                        } catch (e) { console.error(e); }
+                    }
+                    if (typeof cb === 'function') {
+                        cb(replyVal);
+                        return;
+                    }
+                    return Promise.resolve(replyVal);
+                },
+                onMessage: {
+                    addListener(fn) { if (typeof fn === 'function') getListeners().push(fn); },
+                    removeListener(fn) {
+                        const list = getListeners();
+                        const idx = list.indexOf(fn);
+                        if (idx >= 0) list.splice(idx, 1);
+                    },
+                    hasListener(fn) { return getListeners().includes(fn); }
+                }
+            },
+            storage: {
+                local: makeStorageArea(),
+                sync: makeStorageArea(),
+                session: makeStorageArea(),
+                onChanged: { addListener() {}, removeListener() {} }
+            },
+            tabs: {
+                query(queryInfo, cb) {
+                    let tabs = [];
+                    try { tabs = JSON.parse(global.__nnExtTabsQuery() || '[]'); } catch {}
+                    if (queryInfo && typeof queryInfo === 'object') {
+                        if (queryInfo.active === true) tabs = tabs.filter(t => t.active);
+                    }
+                    if (typeof cb === 'function') {
+                        cb(tabs);
+                        return;
+                    }
+                    return Promise.resolve(tabs);
+                },
+                create(createProps, cb) {
+                    const url = createProps && createProps.url ? String(createProps.url) : 'about:hooda';
+                    global.__nnExtTabsCreate(url);
+                    const tabObj = { id: Date.now(), url, active: true };
+                    if (typeof cb === 'function') {
+                        cb(tabObj);
+                        return;
+                    }
+                    return Promise.resolve(tabObj);
+                }
+            },
+            i18n: {
+                getMessage(name) { return global.__nnExtGetI18n(extId, String(name || '')); },
+                getUILanguage() { return 'en-US'; }
+            },
+            action: actionStub,
+            browserAction: actionStub,
+            permissions: {
+                contains(_p, cb) { if (typeof cb === 'function') { cb(true); return; } return Promise.resolve(true); }
+            }
+        };
+    };
 })(globalThis);
 )JS";
+
+// ---- Hooda WebExtensions Native Bridge Functions ----
+
+static JSValue jsExtStorageGet(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (argc < 1) return qStringToJS(ctx, QStringLiteral("{}"));
+    const QString extId = jsToQString(ctx, argv[0]);
+    QStringList keys;
+    if (argc >= 2) {
+        const QJsonDocument kd = QJsonDocument::fromJson(jsToQString(ctx, argv[1]).toUtf8());
+        if (kd.isArray()) {
+            for (const QJsonValue &v : kd.array()) {
+                if (v.isString()) keys.append(v.toString());
+            }
+        }
+    }
+    const QJsonObject res = Hooda::ExtensionManager::instance().storageGet(extId, keys);
+    return qStringToJS(ctx, QString::fromUtf8(QJsonDocument(res).toJson(QJsonDocument::Compact)));
+}
+
+static JSValue jsExtStorageSet(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (argc < 2) return JS_FALSE;
+    const QString extId = jsToQString(ctx, argv[0]);
+    const QJsonDocument idoc = QJsonDocument::fromJson(jsToQString(ctx, argv[1]).toUtf8());
+    if (idoc.isObject()) {
+        Hooda::ExtensionManager::instance().storageSet(extId, idoc.object());
+        return JS_TRUE;
+    }
+    return JS_FALSE;
+}
+
+static JSValue jsExtStorageRemove(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (argc < 2) return JS_FALSE;
+    const QString extId = jsToQString(ctx, argv[0]);
+    QStringList keys;
+    const QJsonDocument kd = QJsonDocument::fromJson(jsToQString(ctx, argv[1]).toUtf8());
+    if (kd.isArray()) {
+        for (const QJsonValue &v : kd.array()) {
+            if (v.isString()) keys.append(v.toString());
+        }
+    }
+    Hooda::ExtensionManager::instance().storageRemove(extId, keys);
+    return JS_TRUE;
+}
+
+static JSValue jsExtStorageClear(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (argc < 1) return JS_FALSE;
+    Hooda::ExtensionManager::instance().storageClear(jsToQString(ctx, argv[0]));
+    return JS_TRUE;
+}
+
+static JSValue jsExtGetManifest(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (argc < 1) return qStringToJS(ctx, QStringLiteral("{}"));
+    const auto *ext = Hooda::ExtensionManager::instance().findById(jsToQString(ctx, argv[0]));
+    if (!ext) return qStringToJS(ctx, QStringLiteral("{}"));
+    return qStringToJS(ctx, QString::fromUtf8(QJsonDocument(ext->rawManifest).toJson(QJsonDocument::Compact)));
+}
+
+static JSValue jsExtGetURL(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (argc < 2) return qStringToJS(ctx, QString());
+    return qStringToJS(ctx, Hooda::ExtensionManager::instance().resolveExtensionUrl(
+                                jsToQString(ctx, argv[0]), jsToQString(ctx, argv[1])));
+}
+
+static JSValue jsExtGetI18n(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (argc < 2) return qStringToJS(ctx, QString());
+    return qStringToJS(ctx, Hooda::ExtensionManager::instance().getI18nMessage(
+                                jsToQString(ctx, argv[0]), jsToQString(ctx, argv[1])));
+}
+
+static JSValue jsExtTabsQuery(JSContext *ctx, JSValueConst, int, JSValueConst *) {
+    const QJsonArray tabs = Hooda::ExtensionManager::instance().queryTabs();
+    return qStringToJS(ctx, QString::fromUtf8(QJsonDocument(tabs).toJson(QJsonDocument::Compact)));
+}
+
+static JSValue jsExtTabsCreate(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (argc >= 1) {
+        Hooda::ExtensionManager::instance().requestCreateTab(jsToQString(ctx, argv[0]));
+    }
+    return JS_UNDEFINED;
+}
 
 // ---- Runtime Implementation ----
 
@@ -1626,6 +1879,7 @@ void Runtime::installGlobals() {
     // Internal native hooks for bootstrap
     JS_SetPropertyStr(m_ctx, global, "__nnSetStyle", JS_NewCFunction(m_ctx, jsNativeSetStyle, "__nnSetStyle", 3));
     JS_SetPropertyStr(m_ctx, global, "__nnGetStyle", JS_NewCFunction(m_ctx, jsNativeGetStyle, "__nnGetStyle", 2));
+    JS_SetPropertyStr(m_ctx, global, "__nnGetComputedStyle", JS_NewCFunction(m_ctx, jsNativeGetComputedStyle, "__nnGetComputedStyle", 2));
     JS_SetPropertyStr(m_ctx, global, "__nnFetch", JS_NewCFunction(m_ctx, jsNativeFetch, "__nnFetch", 6));
     JS_SetPropertyStr(m_ctx, global, "__nnCryptoRandomBytes", JS_NewCFunction(m_ctx, jsCryptoRandomBytes, "__nnCryptoRandomBytes", 1));
     JS_SetPropertyStr(m_ctx, global, "__nnGetHref", JS_NewCFunction(m_ctx, jsLocationGetHref, "__nnGetHref", 0));
@@ -1634,6 +1888,17 @@ void Runtime::installGlobals() {
     JS_SetPropertyStr(m_ctx, global, "__nnLocalSet", JS_NewCFunctionMagic(m_ctx, jsStorageSet, "__nnLocalSet", 2, JS_CFUNC_generic_magic, 1));
     JS_SetPropertyStr(m_ctx, global, "__nnLocalRemove", JS_NewCFunctionMagic(m_ctx, jsStorageRemove, "__nnLocalRemove", 1, JS_CFUNC_generic_magic, 1));
     JS_SetPropertyStr(m_ctx, global, "__nnLocalClear", JS_NewCFunctionMagic(m_ctx, jsStorageClear, "__nnLocalClear", 0, JS_CFUNC_generic_magic, 1));
+
+    // Hooda WebExtensions native hooks
+    JS_SetPropertyStr(m_ctx, global, "__nnExtStorageGet", JS_NewCFunction(m_ctx, jsExtStorageGet, "__nnExtStorageGet", 2));
+    JS_SetPropertyStr(m_ctx, global, "__nnExtStorageSet", JS_NewCFunction(m_ctx, jsExtStorageSet, "__nnExtStorageSet", 2));
+    JS_SetPropertyStr(m_ctx, global, "__nnExtStorageRemove", JS_NewCFunction(m_ctx, jsExtStorageRemove, "__nnExtStorageRemove", 2));
+    JS_SetPropertyStr(m_ctx, global, "__nnExtStorageClear", JS_NewCFunction(m_ctx, jsExtStorageClear, "__nnExtStorageClear", 1));
+    JS_SetPropertyStr(m_ctx, global, "__nnExtGetManifest", JS_NewCFunction(m_ctx, jsExtGetManifest, "__nnExtGetManifest", 1));
+    JS_SetPropertyStr(m_ctx, global, "__nnExtGetURL", JS_NewCFunction(m_ctx, jsExtGetURL, "__nnExtGetURL", 2));
+    JS_SetPropertyStr(m_ctx, global, "__nnExtGetI18n", JS_NewCFunction(m_ctx, jsExtGetI18n, "__nnExtGetI18n", 2));
+    JS_SetPropertyStr(m_ctx, global, "__nnExtTabsQuery", JS_NewCFunction(m_ctx, jsExtTabsQuery, "__nnExtTabsQuery", 0));
+    JS_SetPropertyStr(m_ctx, global, "__nnExtTabsCreate", JS_NewCFunction(m_ctx, jsExtTabsCreate, "__nnExtTabsCreate", 1));
 
     // Dynamic viewport getters on window
     const JSCFunctionListEntry winMetrics[] = {
@@ -2024,7 +2289,7 @@ void Runtime::startFetch(const QString &urlStr, const QString &method,
     req.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
                      QNetworkRequest::NoLessSafeRedirectPolicy);
     req.setHeader(QNetworkRequest::UserAgentHeader,
-                  QStringLiteral("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) NeoNexus/0.2"));
+                  QStringLiteral("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Hooda/0.3"));
 
     const QJsonDocument hdoc = QJsonDocument::fromJson(headersJson.toUtf8());
     if (hdoc.isObject()) {

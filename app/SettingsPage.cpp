@@ -1,8 +1,11 @@
 #include "SettingsPage.h"
 #include "Settings.h"
 
+#include <ExtensionManager.h>
+
 #include <QCheckBox>
 #include <QComboBox>
+#include <QFileDialog>
 #include <QFormLayout>
 #include <QFrame>
 #include <QHBoxLayout>
@@ -62,9 +65,9 @@ SettingsPage::SettingsPage(QWidget *parent) : QWidget(parent) {
     sideLay->setContentsMargins(14, 20, 14, 16);
     sideLay->setSpacing(10);
 
-    auto *brand = new QLabel(QStringLiteral("Neo Nexus"), sidebarWrap);
+    auto *brand = new QLabel(QStringLiteral("Hooda"), sidebarWrap);
     brand->setObjectName(QStringLiteral("SettingsBrand"));
-    auto *brandSub = new QLabel(QStringLiteral("Preferences · v0.2.0"), sidebarWrap);
+    auto *brandSub = new QLabel(QStringLiteral("Hooda Browser · v0.3.0"), sidebarWrap);
     brandSub->setObjectName(QStringLiteral("SettingsBrandSub"));
     sideLay->addWidget(brand);
     sideLay->addWidget(brandSub);
@@ -79,7 +82,8 @@ SettingsPage::SettingsPage(QWidget *parent) : QWidget(parent) {
     m_sidebar->addItem(QStringLiteral("  NexusJS & Engine"));
     m_sidebar->addItem(QStringLiteral("  Privacy & Data"));
     m_sidebar->addItem(QStringLiteral("  Bookmarks"));
-    m_sidebar->addItem(QStringLiteral("  About Neo Nexus"));
+    m_sidebar->addItem(QStringLiteral("  Extensions"));
+    m_sidebar->addItem(QStringLiteral("  About Hooda"));
     m_sidebar->setCurrentRow(0);
     sideLay->addWidget(m_sidebar, 1);
 
@@ -99,12 +103,15 @@ SettingsPage::SettingsPage(QWidget *parent) : QWidget(parent) {
     m_stack->addWidget(wrapScrollable(buildEngineSection(), m_stack));
     m_stack->addWidget(wrapScrollable(buildPrivacySection(), m_stack));
     m_stack->addWidget(wrapScrollable(buildBookmarksSection(), m_stack));
+    m_stack->addWidget(wrapScrollable(buildExtensionsSection(), m_stack));
     m_stack->addWidget(wrapScrollable(buildAboutSection(), m_stack));
     rootLay->addWidget(m_stack, 1);
 
     connect(m_sidebar, &QListWidget::currentRowChanged, m_stack, &QStackedWidget::setCurrentIndex);
     connect(&BrowserSettings::instance(), &BrowserSettings::bookmarksChanged,
             this, &SettingsPage::refreshBookmarksList);
+    connect(&Hooda::ExtensionManager::instance(), &Hooda::ExtensionManager::extensionsChanged,
+            this, &SettingsPage::refreshExtensionsList);
 
     syncFromSettings();
 }
@@ -120,11 +127,11 @@ QWidget *SettingsPage::buildAppearanceSection() {
     lay->addWidget(title);
 
     auto *themeCard = makeCard(w, QStringLiteral("Browser Theme"),
-                               QStringLiteral("Switch between Neo Nexus Slate Dark, Crisp Light, or System appearance."));
+                               QStringLiteral("Switch between Hooda Slate Dark, Crisp Light, or System appearance."));
     auto *themeForm = new QFormLayout();
     themeForm->setSpacing(12);
     m_themeCombo = new QComboBox(themeCard);
-    m_themeCombo->addItem(QStringLiteral("Neo Nexus Dark (Recommended)"), static_cast<int>(BrowserSettings::ThemeMode::Dark));
+    m_themeCombo->addItem(QStringLiteral("Hooda Dark (Recommended)"), static_cast<int>(BrowserSettings::ThemeMode::Dark));
     m_themeCombo->addItem(QStringLiteral("Crisp Light"), static_cast<int>(BrowserSettings::ThemeMode::Light));
     m_themeCombo->addItem(QStringLiteral("Follow System"), static_cast<int>(BrowserSettings::ThemeMode::System));
     themeForm->addRow(QStringLiteral("Color Theme:"), m_themeCombo);
@@ -171,11 +178,11 @@ QWidget *SettingsPage::buildHomeAndTabsSection() {
     lay->addWidget(title);
 
     auto *homeCard = makeCard(w, QStringLiteral("Startup & Home Page"),
-                              QStringLiteral("Choose what opens when you launch Neo Nexus or click the Home button."));
+                              QStringLiteral("Choose what opens when you launch Hooda or click the Home button."));
     auto *homeForm = new QFormLayout();
     homeForm->setSpacing(12);
     m_homeMode = new QComboBox(homeCard);
-    m_homeMode->addItem(QStringLiteral("Neo Nexus Dashboard"), static_cast<int>(BrowserSettings::PageMode::Welcome));
+    m_homeMode->addItem(QStringLiteral("Hooda Dashboard"), static_cast<int>(BrowserSettings::PageMode::Welcome));
     m_homeMode->addItem(QStringLiteral("Blank Page"), static_cast<int>(BrowserSettings::PageMode::Blank));
     m_homeMode->addItem(QStringLiteral("Custom URL"), static_cast<int>(BrowserSettings::PageMode::Custom));
     m_homeCustom = new QLineEdit(homeCard);
@@ -190,7 +197,7 @@ QWidget *SettingsPage::buildHomeAndTabsSection() {
     auto *tabForm = new QFormLayout();
     tabForm->setSpacing(12);
     m_newTabMode = new QComboBox(tabCard);
-    m_newTabMode->addItem(QStringLiteral("Neo Nexus Dashboard"), static_cast<int>(BrowserSettings::PageMode::Welcome));
+    m_newTabMode->addItem(QStringLiteral("Hooda Dashboard"), static_cast<int>(BrowserSettings::PageMode::Welcome));
     m_newTabMode->addItem(QStringLiteral("Blank Page"), static_cast<int>(BrowserSettings::PageMode::Blank));
     m_newTabMode->addItem(QStringLiteral("Custom URL"), static_cast<int>(BrowserSettings::PageMode::Custom));
     m_newTabCustom = new QLineEdit(tabCard);
@@ -260,7 +267,7 @@ QWidget *SettingsPage::buildEngineSection() {
     lay->addWidget(title);
 
     auto *jsCard = makeCard(w, QStringLiteral("JavaScript Runtime"),
-                            QStringLiteral("Neo Nexus includes NexusJS (powered by QuickJS-ng for full ES6–ES2024 support, async/await, Promises, and fetch) with zero V8, SpiderMonkey, or JavaScriptCore."));
+                            QStringLiteral("Hooda includes NexusJS (powered by QuickJS-ng for full ES6–ES2024 support, async/await, Promises, and fetch) with zero V8, SpiderMonkey, or JavaScriptCore."));
     auto *form = new QFormLayout();
     form->setSpacing(12);
 
@@ -277,9 +284,10 @@ QWidget *SettingsPage::buildEngineSection() {
     lay->addWidget(jsCard);
 
     auto *archCard = makeCard(w, QStringLiteral("Engine Architecture Status"),
-                              QStringLiteral("• Rendering Engine: NexusCore (KHTML C++17 / Qt 6 — zero Gecko, WebKit, or Chromium)\n"
+                              QStringLiteral("• Rendering Engine: Hooda Core (KHTML C++17 / Qt 6 — zero Gecko, WebKit, or Chromium)\n"
+                                             "• Modern CSS: Custom Properties (var()), calc()/min()/max()/clamp(), Flexbox, CSS Compat Translator\n"
                                              "• JavaScript Engine: NexusJS (QuickJS-ng ES2023+ + live DOM, fetch, timers, storage)\n"
-                                             "• Next Milestones: CSS Custom Properties (var()), CSS Flexbox & Grid, Multi-Process Tabs over IPC"));
+                                             "• Next Milestones: CSS Grid, WebExtensions Compatibility Layer, Multi-Process Tabs over IPC"));
     lay->addWidget(archCard);
     lay->addStretch();
 
@@ -373,18 +381,143 @@ QWidget *SettingsPage::buildBookmarksSection() {
     return w;
 }
 
+QWidget *SettingsPage::buildExtensionsSection() {
+    auto *w = new QWidget();
+    auto *lay = new QVBoxLayout(w);
+    lay->setContentsMargins(32, 28, 32, 28);
+    lay->setSpacing(18);
+
+    auto *title = new QLabel(QStringLiteral("Extensions"), w);
+    title->setObjectName(QStringLiteral("SectionHeading"));
+    lay->addWidget(title);
+
+    auto *installCard = makeCard(
+        w, QStringLiteral("Hooda WebExtensions Engine (Chrome & Firefox MV2 / MV3)"),
+        QStringLiteral("Install unpacked folders or packaged Chrome (.crx / .zip) and Firefox (.xpi / .zip) extensions. "
+                       "Content scripts, injected CSS, toolbar popups, chrome.*/browser.* storage/runtime/tabs APIs, "
+                       "and declarativeNetRequest ad/tracker blocking run natively on Hooda."));
+
+    auto *btnRow = new QHBoxLayout();
+    auto *loadUnpackedBtn = new QPushButton(QStringLiteral("Load Unpacked Folder..."), installCard);
+    auto *installPkgBtn = new QPushButton(QStringLiteral("Install Package (.zip / .xpi / .crx)..."), installCard);
+    installPkgBtn->setObjectName(QStringLiteral("SecondaryButton"));
+    btnRow->addWidget(loadUnpackedBtn);
+    btnRow->addWidget(installPkgBtn);
+    btnRow->addStretch();
+    qobject_cast<QVBoxLayout *>(installCard->layout())->addLayout(btnRow);
+
+    m_extensionsStatus = new QLabel(QString(), installCard);
+    m_extensionsStatus->setObjectName(QStringLiteral("CardSubtitle"));
+    m_extensionsStatus->setWordWrap(true);
+    qobject_cast<QVBoxLayout *>(installCard->layout())->addWidget(m_extensionsStatus);
+    lay->addWidget(installCard);
+
+    auto *listCard = makeCard(w, QStringLiteral("Installed Extensions"),
+                              QStringLiteral("Select an extension below to enable, disable, or remove it."));
+    m_extensionsList = new QListWidget(listCard);
+    m_extensionsList->setMinimumHeight(230);
+    qobject_cast<QVBoxLayout *>(listCard->layout())->addWidget(m_extensionsList);
+
+    auto *actionRow = new QHBoxLayout();
+    auto *toggleBtn = new QPushButton(QStringLiteral("Enable / Disable"), listCard);
+    auto *removeBtn = new QPushButton(QStringLiteral("Remove Extension"), listCard);
+    removeBtn->setObjectName(QStringLiteral("DangerButton"));
+    actionRow->addWidget(toggleBtn);
+    actionRow->addWidget(removeBtn);
+    actionRow->addStretch();
+    qobject_cast<QVBoxLayout *>(listCard->layout())->addLayout(actionRow);
+    lay->addWidget(listCard);
+    lay->addStretch();
+
+    connect(loadUnpackedBtn, &QPushButton::clicked, this, [this]() {
+        const QString dir = QFileDialog::getExistingDirectory(this, QStringLiteral("Select Unpacked Extension Folder"));
+        if (dir.isEmpty()) return;
+        QString err;
+        const QString id = Hooda::ExtensionManager::instance().installFromFolder(dir, false, &err);
+        if (id.isEmpty()) {
+            m_extensionsStatus->setText(QStringLiteral("Install failed: %1").arg(err));
+        } else {
+            m_extensionsStatus->setText(QStringLiteral("Loaded unpacked extension '%1'.").arg(id));
+        }
+    });
+
+    connect(installPkgBtn, &QPushButton::clicked, this, [this]() {
+        const QString pkg = QFileDialog::getOpenFileName(
+            this, QStringLiteral("Install Chrome / Firefox Extension"), QString(),
+            QStringLiteral("WebExtensions (*.zip *.xpi *.crx);;All Files (*)"));
+        if (pkg.isEmpty()) return;
+        QString err;
+        const QString id = Hooda::ExtensionManager::instance().installFromPackage(pkg, &err);
+        if (id.isEmpty()) {
+            m_extensionsStatus->setText(QStringLiteral("Install failed: %1").arg(err));
+        } else {
+            m_extensionsStatus->setText(QStringLiteral("Installed extension package '%1'.").arg(id));
+        }
+    });
+
+    connect(toggleBtn, &QPushButton::clicked, this, [this]() {
+        if (auto *it = m_extensionsList->currentItem()) {
+            const QString id = it->data(Qt::UserRole).toString();
+            if (const auto *ext = Hooda::ExtensionManager::instance().findById(id)) {
+                Hooda::ExtensionManager::instance().setExtensionEnabled(id, !ext->enabled);
+            }
+        }
+    });
+
+    connect(removeBtn, &QPushButton::clicked, this, [this]() {
+        if (auto *it = m_extensionsList->currentItem()) {
+            const QString id = it->data(Qt::UserRole).toString();
+            Hooda::ExtensionManager::instance().removeExtension(id);
+            m_extensionsStatus->setText(QStringLiteral("Removed extension '%1'.").arg(id));
+        }
+    });
+
+    refreshExtensionsList();
+    return w;
+}
+
+void SettingsPage::selectSection(int index) {
+    if (m_sidebar && index >= 0 && index < m_sidebar->count()) {
+        m_sidebar->setCurrentRow(index);
+    }
+}
+
+void SettingsPage::refreshExtensionsList() {
+    if (!m_extensionsList) return;
+    m_extensionsList->clear();
+    const auto exts = Hooda::ExtensionManager::instance().extensions();
+    for (const auto &ext : exts) {
+        const QString state = ext.enabled ? QStringLiteral("ON") : QStringLiteral("OFF");
+        const QString perms = ext.permissions.isEmpty()
+            ? QStringLiteral("none")
+            : ext.permissions.join(QStringLiteral(", "));
+        const QString label = QStringLiteral("[%1] %2  v%3  (MV%4)  ·  Scripts: %5  ·  Block rules: %6  ·  Perms: %7")
+            .arg(state, ext.name, ext.version, QString::number(ext.manifestVersion),
+                 QString::number(ext.contentScripts.size()),
+                 QString::number(ext.blockRules.size()), perms);
+        auto *item = new QListWidgetItem(label);
+        item->setData(Qt::UserRole, ext.id);
+        m_extensionsList->addItem(item);
+    }
+    if (m_extensionsStatus && m_extensionsStatus->text().isEmpty()) {
+        m_extensionsStatus->setText(QStringLiteral("%1 extension(s) installed · %2 network request(s) blocked this session.")
+            .arg(exts.size())
+            .arg(Hooda::ExtensionManager::instance().totalBlockedCount()));
+    }
+}
+
 QWidget *SettingsPage::buildAboutSection() {
     auto *w = new QWidget();
     auto *lay = new QVBoxLayout(w);
     lay->setContentsMargins(32, 28, 32, 28);
     lay->setSpacing(18);
 
-    auto *title = new QLabel(QStringLiteral("About Neo Nexus"), w);
+    auto *title = new QLabel(QStringLiteral("About Hooda"), w);
     title->setObjectName(QStringLiteral("SectionHeading"));
     lay->addWidget(title);
 
-    auto *card = makeCard(w, QStringLiteral("Neo Nexus Browser v0.2.0"),
-                          QStringLiteral("An independent, open-source C++17 web browser and rendering engine built on KHTML + Qt 6 + NexusJS (QuickJS-ng ES2023+).\n\n"
+    auto *card = makeCard(w, QStringLiteral("Hooda Browser v0.3.0"),
+                          QStringLiteral("An independent, open-source C++17 web browser and rendering engine built on KHTML + Qt 6 + QuickJS-ng.\n\n"
                                          "Strictly zero Gecko, zero WebKit, zero Chromium/Blink, and zero KDE Frameworks."));
     auto *ghBtn = new QPushButton(QStringLiteral("Open GitHub Repository (ShalalaX/neo-nexus)"), card);
     qobject_cast<QVBoxLayout *>(card->layout())->addWidget(ghBtn, 0, Qt::AlignLeft);
@@ -442,7 +575,7 @@ void SettingsPage::updateConditionalFields() {
     m_searchCustom->setEnabled(m_searchEngine->currentData().toString() == QLatin1String("custom"));
 
     auto &cfg = BrowserSettings::instance();
-    QString preview = cfg.resolveAddressInput(QStringLiteral("neo nexus browser")).toString();
+    QString preview = cfg.resolveAddressInput(QStringLiteral("hooda browser")).toString();
     if (m_searchPreview) {
         m_searchPreview->setText(preview);
     }

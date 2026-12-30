@@ -30,6 +30,9 @@
 #include "css/css_valueimpl.h"
 #include "css/csshelper.h"
 #include "css/css_webfont.h"
+#include "css/css_calc.h"
+#include "css/css_modern_values.h"
+#include "css/cssparser.h"
 #include "rendering/render_object.h"
 #include "html/html_documentimpl.h"
 #include "html/html_elementimpl.h"
@@ -785,6 +788,17 @@ RenderStyle *CSSStyleSelector::styleForElement(ElementImpl *e, RenderStyle *fall
         fontDirty = false;
 
         if (propsToApply.size()) {
+            // Pass 1: Apply all CSS Custom Properties (--*) in cascade order first so
+            // var(...) references in any property (including font-size, color, display) can resolve them.
+            for (unsigned int i = 0; i < propsToApply.size(); ++i) {
+                DOM::CSSProperty *prop = propsToApply[i]->prop;
+                if (prop->m_id == CSS_PROP__NEONEXUS_CUSTOM_PROP && prop->value() && prop->value()->isCustomPropertyValue()) {
+                    auto *cv = static_cast<CSSCustomPropertyValueImpl *>(prop->value());
+                    style->setCustomProperty(cv->name(), cv->rawValue());
+                }
+            }
+
+            // Pass 2: Apply all normal properties, substituting var(...) on demand.
             for (unsigned int i = 0; i < propsToApply.size(); ++i) {
                 if (fontDirty && propsToApply[i]->priority >= (1 << 30)) {
                     // we are past the font properties, time to update to the
@@ -796,8 +810,24 @@ RenderStyle *CSSStyleSelector::styleForElement(ElementImpl *e, RenderStyle *fall
                     fontDirty = false;
                 }
                 DOM::CSSProperty *prop = propsToApply[i]->prop;
-//      if (prop->m_id == CSS_PROP__KONQ_USER_INPUT) qCDebug(KHTML_LOG) << "El: "<<e->nodeName().string() << " user-input: "<<((CSSPrimitiveValueImpl *)prop->value())->getIdent();
-//      if (prop->m_id == CSS_PROP_TEXT_TRANSFORM) qCDebug(KHTML_LOG) << "El: "<<e->nodeName().string();
+                if (prop->m_id == CSS_PROP__NEONEXUS_CUSTOM_PROP) {
+                    continue;
+                }
+                if (prop->value() && prop->value()->isVarPendingValue()) {
+                    auto *vp = static_cast<CSSVarPendingValueImpl *>(prop->value());
+                    bool ok = false;
+                    QString expanded = substituteCSSVariables(vp->rawValue(), style, &ok);
+                    if (ok && !expanded.trimmed().isEmpty()) {
+                        CSSParser varParser(strictParsing);
+                        if (varParser.parseValueForStyleSelector(prop->m_id, DOMString(expanded), prop->isImportant(), e ? e->document() : nullptr)) {
+                            for (int j = 0; j < varParser.numParsedProperties; ++j) {
+                                DOM::CSSProperty *sub = varParser.parsedProperties[j];
+                                applyRule(sub->m_id, sub->value());
+                            }
+                        }
+                    }
+                    continue;
+                }
                 applyRule(prop->m_id, prop->value());
             }
             if (fontDirty) {
@@ -813,6 +843,24 @@ RenderStyle *CSSStyleSelector::styleForElement(ElementImpl *e, RenderStyle *fall
 
         if (pseudoProps.size()) {
             fontDirty = false;
+            // First apply any custom properties targeting pseudo-elements
+            for (unsigned int i = 0; i < pseudoProps.size(); ++i) {
+                DOM::CSSProperty *prop = pseudoProps[i]->prop;
+                if (prop->m_id != CSS_PROP__NEONEXUS_CUSTOM_PROP || !prop->value() || !prop->value()->isCustomPropertyValue()) {
+                    continue;
+                }
+                RenderStyle *pseudoStyle = style->getPseudoStyle(pseudoProps[i]->pseudoId);
+                if (!pseudoStyle) {
+                    pseudoStyle = style->addPseudoStyle(pseudoProps[i]->pseudoId);
+                    if (pseudoStyle) {
+                        pseudoStyle->inheritFrom(style);
+                    }
+                }
+                if (pseudoStyle) {
+                    auto *cv = static_cast<CSSCustomPropertyValueImpl *>(prop->value());
+                    pseudoStyle->setCustomProperty(cv->name(), cv->rawValue());
+                }
+            }
             //qDebug("%d applying %d pseudo props", e->cssTagId(), pseudoProps->count() );
             for (unsigned int i = 0; i < pseudoProps.size(); ++i) {
                 if (fontDirty && pseudoProps[i]->priority >= (1 << 30)) {
@@ -825,6 +873,11 @@ RenderStyle *CSSStyleSelector::styleForElement(ElementImpl *e, RenderStyle *fall
                         pseudoStyle = pseudoStyle->pseudoStyle;
                     }
                     fontDirty = false;
+                }
+
+                DOM::CSSProperty *prop = pseudoProps[i]->prop;
+                if (prop->m_id == CSS_PROP__NEONEXUS_CUSTOM_PROP) {
+                    continue;
                 }
 
                 RenderStyle *pseudoStyle;
@@ -841,8 +894,22 @@ RenderStyle *CSSStyleSelector::styleForElement(ElementImpl *e, RenderStyle *fall
                 parentStyle = style;
                 style = pseudoStyle;
                 if (pseudoStyle) {
-                    DOM::CSSProperty *prop = pseudoProps[i]->prop;
-                    applyRule(prop->m_id, prop->value());
+                    if (prop->value() && prop->value()->isVarPendingValue()) {
+                        auto *vp = static_cast<CSSVarPendingValueImpl *>(prop->value());
+                        bool ok = false;
+                        QString expanded = substituteCSSVariables(vp->rawValue(), pseudoStyle, &ok);
+                        if (ok && !expanded.trimmed().isEmpty()) {
+                            CSSParser varParser(strictParsing);
+                            if (varParser.parseValueForStyleSelector(prop->m_id, DOMString(expanded), prop->isImportant(), e ? e->document() : nullptr)) {
+                                for (int j = 0; j < varParser.numParsedProperties; ++j) {
+                                    DOM::CSSProperty *sub = varParser.parsedProperties[j];
+                                    applyRule(sub->m_id, sub->value());
+                                }
+                            }
+                        }
+                    } else {
+                        applyRule(prop->m_id, prop->value());
+                    }
                 }
                 style = oldStyle;
                 parentStyle = oldParentStyle;
@@ -941,15 +1008,16 @@ void CSSStyleSelector::adjustRenderStyle(RenderStyle *style, DOM::ElementImpl *e
         // position or float an inline, compact, or run-in.  Cache the original display, since it
         // may be needed for positioned elements that have to compute their static normal flow
         // positions.  We also force inline-level roots to be block-level.
-        if (style->display() != BLOCK && style->display() != TABLE /*&& style->display() != BOX*/ &&
+        if (style->display() != BLOCK && style->display() != TABLE && style->display() != FLEX && style->display() != GRID &&
                 (style->position() == PABSOLUTE || style->position() == PFIXED || style->floating() != FNONE ||
                  (e && e->document()->documentElement() == e))) {
             if (style->display() == INLINE_TABLE) {
                 style->setDisplay(TABLE);
-            }
-//             else if (style->display() == INLINE_BOX)
-//                 style->setDisplay(BOX);
-            else if (style->display() == LIST_ITEM) {
+            } else if (style->display() == INLINE_FLEX) {
+                style->setDisplay(FLEX);
+            } else if (style->display() == INLINE_GRID) {
+                style->setDisplay(GRID);
+            } else if (style->display() == LIST_ITEM) {
                 // It is a WinIE bug that floated list items lose their bullets, so we'll emulate the quirk,
                 // but only in quirks mode.
                 if (!strictParsing && style->floating() != FNONE) {
@@ -957,6 +1025,22 @@ void CSSStyleSelector::adjustRenderStyle(RenderStyle *style, DOM::ElementImpl *e
                 }
             } else {
                 style->setDisplay(BLOCK);
+            }
+        } else if (e && parentStyle && (parentStyle->isDisplayFlexibleBox() || parentStyle->isDisplayGrid()) &&
+                   style->position() != PABSOLUTE && style->position() != PFIXED) {
+            // CSS Flexbox §4 & CSS Grid §4: Blockify in-flow flex/grid items
+            if (style->display() == INLINE || style->display() == INLINE_BLOCK ||
+                    style->display() == RUN_IN || style->display() == COMPACT) {
+                style->setDisplay(BLOCK);
+            } else if (style->display() == INLINE_TABLE) {
+                style->setDisplay(TABLE);
+            } else if (style->display() == INLINE_FLEX) {
+                style->setDisplay(FLEX);
+            } else if (style->display() == INLINE_GRID) {
+                style->setDisplay(GRID);
+            }
+            if (style->floating() != FNONE) {
+                style->setFloating(FNONE);
             }
         } else if (e && e->id() == ID_BUTTON && style->isOriginalDisplayInlineType()) {
             // <button>s are supposed to be replaced elements; but we don't handle
@@ -995,9 +1079,10 @@ void CSSStyleSelector::adjustRenderStyle(RenderStyle *style, DOM::ElementImpl *e
     }
 
     // Finally update our text decorations in effect, but don't allow text-decoration to percolate through
-    // tables, inline blocks, inline tables, or run-ins.
+    // tables, inline blocks, inline tables, flexboxes, grids, or run-ins.
     if (style->display() == TABLE || style->display() == INLINE_TABLE || style->display() == RUN_IN
-            || style->display() == INLINE_BLOCK /*|| style->display() == INLINE_BOX*/) {
+            || style->display() == INLINE_BLOCK || style->display() == FLEX || style->display() == INLINE_FLEX
+            || style->display() == GRID || style->display() == INLINE_GRID) {
         style->setTextDecorationsInEffect(style->textDecoration());
     } else {
         style->addToTextDecorationsInEffect(style->textDecoration());
@@ -1092,6 +1177,7 @@ void CSSStyleSelector::addInlineDeclarations(DOM::ElementImpl *e)
         case CSS_PROP_COLOR:
         case CSS_PROP_DIRECTION:
         case CSS_PROP_DISPLAY:
+        case CSS_PROP__NEONEXUS_CUSTOM_PROP:
             // these have to be applied first, because other properties use the computed
             // values of these properties.
             first = true;
@@ -2434,6 +2520,7 @@ void CSSOrderedPropertyList::append(DOM::CSSStyleDeclarationImpl *decl, uint sel
         case CSS_PROP_COLOR:
         case CSS_PROP_DIRECTION:
         case CSS_PROP_DISPLAY:
+        case CSS_PROP__NEONEXUS_CUSTOM_PROP:
             // these have to be applied first, because other properties use the computed
             // values of these porperties.
             first = true;
@@ -2449,11 +2536,26 @@ void CSSOrderedPropertyList::append(DOM::CSSStyleDeclarationImpl *decl, uint sel
 // -------------------------------------------------------------------------------------
 // this is mostly boring stuff on how to apply a certain rule to the renderstyle...
 
-static Length convertToLength(CSSPrimitiveValueImpl *primitiveValue, RenderStyle *style, RenderStyle *rootStyle, int logicalDpiY, bool *ok = nullptr)
+static Length convertToLength(CSSPrimitiveValueImpl *primitiveValue, RenderStyle *style, RenderStyle *rootStyle, int logicalDpiY, bool *ok = nullptr, KHTMLView *view = nullptr)
 {
     Length l;
     if (!primitiveValue) {
         if (ok) {
+            *ok = false;
+        }
+    } else if (primitiveValue->isCalcValue()) {
+        CalcEvalContext ctx;
+        ctx.style = style;
+        ctx.rootStyle = rootStyle;
+        ctx.logicalDpiY = logicalDpiY;
+        if (view) {
+            ctx.viewportWidth = view->visibleWidth();
+            ctx.viewportHeight = view->visibleHeight();
+        }
+        CalcResult r = evaluateCalcExpression(static_cast<CSSCalcValueImpl *>(primitiveValue)->expression(), ctx);
+        if (r.valid) {
+            l = r.toLength();
+        } else if (ok) {
             *ok = false;
         }
     } else {
@@ -3551,7 +3653,13 @@ void CSSStyleSelector::applyRule(int id, DOM::CSSValueImpl *value)
 
         if (primitiveValue && !apply) {
             int type = primitiveValue->primitiveType();
-            if (type > CSSPrimitiveValue::CSS_PERCENTAGE && type < CSSPrimitiveValue::CSS_DEG)
+            if (primitiveValue->isCalcValue()) {
+                bool ok = true;
+                l = convertToLength(primitiveValue, style, m_rootStyle, logicalDpiY, &ok, view);
+                if (!ok) {
+                    return;
+                }
+            } else if (type > CSSPrimitiveValue::CSS_PERCENTAGE && type < CSSPrimitiveValue::CSS_DEG)
                 // Handle our quirky margin units if we have them.
                 l = Length(primitiveValue->computeLength(style, m_rootStyle, logicalDpiY), Fixed, primitiveValue->isQuirkValue());
             else if (type == CSSPrimitiveValue::CSS_PERCENTAGE) {
@@ -3630,7 +3738,13 @@ void CSSStyleSelector::applyRule(int id, DOM::CSSValueImpl *value)
 
         if (primitiveValue && !apply) {
             int type = primitiveValue->primitiveType();
-            if (type > CSSPrimitiveValue::CSS_PERCENTAGE && type < CSSPrimitiveValue::CSS_DEG) {
+            if (primitiveValue->isCalcValue()) {
+                bool ok = true;
+                l = convertToLength(primitiveValue, style, m_rootStyle, logicalDpiY, &ok, view);
+                if (!ok) {
+                    return;
+                }
+            } else if (type > CSSPrimitiveValue::CSS_PERCENTAGE && type < CSSPrimitiveValue::CSS_DEG) {
                 l = Length(primitiveValue->computeLength(style, m_rootStyle, logicalDpiY), Fixed);
             } else if (type == CSSPrimitiveValue::CSS_PERCENTAGE) {
                 l = Length(primitiveValue->floatValue(CSSPrimitiveValue::CSS_PERCENTAGE), Percent);
@@ -3748,7 +3862,21 @@ void CSSStyleSelector::applyRule(int id, DOM::CSSValueImpl *value)
 
         } else {
             const int type = primitiveValue->primitiveType();
-            if (type > CSSPrimitiveValue::CSS_PERCENTAGE && type < CSSPrimitiveValue::CSS_DEG) {
+            if (primitiveValue->isCalcValue()) {
+                CalcEvalContext ctx;
+                ctx.style = parentStyle;
+                ctx.rootStyle = isRootElement ? m_rootDefaultStyle : m_rootStyle;
+                ctx.logicalDpiY = logicalDpiY;
+                if (view) {
+                    ctx.viewportWidth = view->visibleWidth();
+                    ctx.viewportHeight = view->visibleHeight();
+                }
+                CalcResult r = evaluateCalcExpression(static_cast<CSSCalcValueImpl *>(primitiveValue)->expression(), ctx);
+                if (!r.valid) {
+                    return;
+                }
+                size = qRound(r.toPixels(parentStyle ? parentStyle->font().pixelSize() : 16.0));
+            } else if (type > CSSPrimitiveValue::CSS_PERCENTAGE && type < CSSPrimitiveValue::CSS_DEG) {
                 // Scale for the font zoom factor only for types other than "em", "ex", "ch", "rem",
                 // since those are already based on the font size.
                 if (!khtml::printpainter && !(type >= CSSPrimitiveValue::CSS_EMS && type <= CSSPrimitiveValue::CSS_REMS) && view && view->part()) {
@@ -3809,6 +3937,19 @@ void CSSStyleSelector::applyRule(int id, DOM::CSSValueImpl *value)
             return;
         }
 
+        if (primitiveValue->isCalcValue()) {
+            CalcEvalContext ctx;
+            ctx.style = style;
+            ctx.rootStyle = m_rootStyle;
+            ctx.logicalDpiY = logicalDpiY;
+            CalcResult r = evaluateCalcExpression(static_cast<CSSCalcValueImpl *>(primitiveValue)->expression(), ctx);
+            if (!r.valid || !r.isNumber) {
+                return;
+            }
+            style->setZIndex(qRound(r.pixels));
+            return;
+        }
+
         if (primitiveValue->primitiveType() != CSSPrimitiveValue::CSS_NUMBER) {
             return;    // Error case.
         }
@@ -3845,6 +3986,24 @@ void CSSStyleSelector::applyRule(int id, DOM::CSSValueImpl *value)
         const int type = primitiveValue->primitiveType();
         if (primitiveValue->getIdent() == CSS_VAL_NORMAL) {
             lineHeight = Length(-100.0, Percent);
+        } else if (primitiveValue->isCalcValue()) {
+            CalcEvalContext ctx;
+            ctx.style = style;
+            ctx.rootStyle = m_rootStyle;
+            ctx.logicalDpiY = logicalDpiY;
+            if (view) {
+                ctx.viewportWidth = view->visibleWidth();
+                ctx.viewportHeight = view->visibleHeight();
+            }
+            CalcResult r = evaluateCalcExpression(static_cast<CSSCalcValueImpl *>(primitiveValue)->expression(), ctx);
+            if (!r.valid) {
+                return;
+            }
+            if (r.isNumber) {
+                lineHeight = Length(r.pixels * 100.0, Percent);
+            } else {
+                lineHeight = Length(qRound(r.toPixels(style->font().pixelSize())), Fixed);
+            }
         } else if (type > CSSPrimitiveValue::CSS_PERCENTAGE && type < CSSPrimitiveValue::CSS_DEG) {
             // Scale for the font zoom factor only for types other than "em", "ex", "ch", "rem",
             // since those are already based on the font size.
@@ -4467,7 +4626,22 @@ void CSSStyleSelector::applyRule(int id, DOM::CSSValueImpl *value)
     }
     case CSS_PROP_OPACITY:
         HANDLE_INITIAL_AND_INHERIT_ON_NONINHERITED_PROPERTY(opacity, Opacity)
-        if (!primitiveValue || primitiveValue->primitiveType() != CSSPrimitiveValue::CSS_NUMBER) {
+        if (!primitiveValue) {
+            return;
+        }
+        if (primitiveValue->isCalcValue()) {
+            CalcEvalContext ctx;
+            ctx.style = style;
+            ctx.rootStyle = m_rootStyle;
+            ctx.logicalDpiY = logicalDpiY;
+            CalcResult r = evaluateCalcExpression(static_cast<CSSCalcValueImpl *>(primitiveValue)->expression(), ctx);
+            if (!r.valid || !r.isNumber) {
+                return;
+            }
+            style->setOpacity(qMin(1.0f, qMax(0.0f, static_cast<float>(r.pixels))));
+            break;
+        }
+        if (primitiveValue->primitiveType() != CSSPrimitiveValue::CSS_NUMBER) {
             return;    // Error case.
         }
 
@@ -4622,6 +4796,480 @@ void CSSStyleSelector::applyRule(int id, DOM::CSSValueImpl *value)
         style->setWordWrap(primitiveValue->getIdent() == CSS_VAL_NORMAL ? WWNORMAL : WWBREAKWORD);
         break;
     }
+    case CSS_PROP__NEONEXUS_CUSTOM_PROP:
+        return;
+
+    /* Flexbox properties */
+    case CSS_PROP_FLEX_DIRECTION: {
+        HANDLE_INITIAL_AND_INHERIT_ON_NONINHERITED_PROPERTY(flexDirection, FlexDirection)
+        if (!primitiveValue) {
+            return;
+        }
+        switch (primitiveValue->getIdent()) {
+        case CSS_VAL_ROW:            style->setFlexDirection(FLEX_ROW); break;
+        case CSS_VAL_ROW_REVERSE:    style->setFlexDirection(FLEX_ROW_REVERSE); break;
+        case CSS_VAL_COLUMN:         style->setFlexDirection(FLEX_COLUMN); break;
+        case CSS_VAL_COLUMN_REVERSE: style->setFlexDirection(FLEX_COLUMN_REVERSE); break;
+        default: break;
+        }
+        break;
+    }
+    case CSS_PROP_FLEX_WRAP: {
+        HANDLE_INITIAL_AND_INHERIT_ON_NONINHERITED_PROPERTY(flexWrap, FlexWrap)
+        if (!primitiveValue) {
+            return;
+        }
+        switch (primitiveValue->getIdent()) {
+        case CSS_VAL_NOWRAP:       style->setFlexWrap(FLEX_NOWRAP); break;
+        case CSS_VAL_WRAP:         style->setFlexWrap(FLEX_WRAP); break;
+        case CSS_VAL_WRAP_REVERSE: style->setFlexWrap(FLEX_WRAP_REVERSE); break;
+        default: break;
+        }
+        break;
+    }
+    case CSS_PROP_FLEX_FLOW: {
+        if (isInherit) {
+            style->setInheritedNoninherited(true);
+            style->setFlexDirection(parentStyle->flexDirection());
+            style->setFlexWrap(parentStyle->flexWrap());
+        } else if (isInitial) {
+            style->setFlexDirection(RenderStyle::initialFlexDirection());
+            style->setFlexWrap(RenderStyle::initialFlexWrap());
+        }
+        break;
+    }
+    case CSS_PROP_JUSTIFY_CONTENT: {
+        HANDLE_INITIAL_AND_INHERIT_ON_NONINHERITED_PROPERTY(justifyContent, JustifyContent)
+        if (!primitiveValue) {
+            return;
+        }
+        switch (primitiveValue->getIdent()) {
+        case CSS_VAL_FLEX_START:
+        case CSS_VAL_START:
+        case CSS_VAL_LEFT:          style->setJustifyContent(JC_FLEX_START); break;
+        case CSS_VAL_FLEX_END:
+        case CSS_VAL_END:
+        case CSS_VAL_RIGHT:         style->setJustifyContent(JC_FLEX_END); break;
+        case CSS_VAL_CENTER:        style->setJustifyContent(JC_CENTER); break;
+        case CSS_VAL_SPACE_BETWEEN: style->setJustifyContent(JC_SPACE_BETWEEN); break;
+        case CSS_VAL_SPACE_AROUND:  style->setJustifyContent(JC_SPACE_AROUND); break;
+        case CSS_VAL_SPACE_EVENLY:  style->setJustifyContent(JC_SPACE_EVENLY); break;
+        default: break;
+        }
+        break;
+    }
+    case CSS_PROP_ALIGN_ITEMS: {
+        HANDLE_INITIAL_AND_INHERIT_ON_NONINHERITED_PROPERTY(alignItems, AlignItems)
+        if (!primitiveValue) {
+            return;
+        }
+        switch (primitiveValue->getIdent()) {
+        case CSS_VAL_STRETCH:    style->setAlignItems(AI_STRETCH); break;
+        case CSS_VAL_FLEX_START:
+        case CSS_VAL_START:      style->setAlignItems(AI_FLEX_START); break;
+        case CSS_VAL_FLEX_END:
+        case CSS_VAL_END:        style->setAlignItems(AI_FLEX_END); break;
+        case CSS_VAL_CENTER:     style->setAlignItems(AI_CENTER); break;
+        case CSS_VAL_BASELINE:   style->setAlignItems(AI_BASELINE); break;
+        default: break;
+        }
+        break;
+    }
+    case CSS_PROP_ALIGN_SELF: {
+        HANDLE_INITIAL_AND_INHERIT_ON_NONINHERITED_PROPERTY(alignSelf, AlignSelf)
+        if (!primitiveValue) {
+            return;
+        }
+        switch (primitiveValue->getIdent()) {
+        case CSS_VAL_AUTO:       style->setAlignSelf(AI_AUTO); break;
+        case CSS_VAL_STRETCH:    style->setAlignSelf(AI_STRETCH); break;
+        case CSS_VAL_FLEX_START:
+        case CSS_VAL_START:      style->setAlignSelf(AI_FLEX_START); break;
+        case CSS_VAL_FLEX_END:
+        case CSS_VAL_END:        style->setAlignSelf(AI_FLEX_END); break;
+        case CSS_VAL_CENTER:     style->setAlignSelf(AI_CENTER); break;
+        case CSS_VAL_BASELINE:   style->setAlignSelf(AI_BASELINE); break;
+        default: break;
+        }
+        break;
+    }
+    case CSS_PROP_ALIGN_CONTENT: {
+        HANDLE_INITIAL_AND_INHERIT_ON_NONINHERITED_PROPERTY(alignContent, AlignContent)
+        if (!primitiveValue) {
+            return;
+        }
+        switch (primitiveValue->getIdent()) {
+        case CSS_VAL_STRETCH:       style->setAlignContent(AC_STRETCH); break;
+        case CSS_VAL_FLEX_START:
+        case CSS_VAL_START:         style->setAlignContent(AC_FLEX_START); break;
+        case CSS_VAL_FLEX_END:
+        case CSS_VAL_END:           style->setAlignContent(AC_FLEX_END); break;
+        case CSS_VAL_CENTER:        style->setAlignContent(AC_CENTER); break;
+        case CSS_VAL_SPACE_BETWEEN: style->setAlignContent(AC_SPACE_BETWEEN); break;
+        case CSS_VAL_SPACE_AROUND:  style->setAlignContent(AC_SPACE_AROUND); break;
+        case CSS_VAL_SPACE_EVENLY:  style->setAlignContent(AC_SPACE_EVENLY); break;
+        default: break;
+        }
+        break;
+    }
+    case CSS_PROP_FLEX_GROW: {
+        HANDLE_INITIAL_AND_INHERIT_ON_NONINHERITED_PROPERTY(flexGrow, FlexGrow)
+        if (!primitiveValue) {
+            return;
+        }
+        double g = 0.0;
+        if (primitiveValue->isCalcValue()) {
+            CalcEvalContext ctx{style, m_rootStyle, logicalDpiY, view ? view->visibleWidth() : 0, view ? view->visibleHeight() : 0};
+            CalcResult r = evaluateCalcExpression(static_cast<CSSCalcValueImpl *>(primitiveValue)->expression(), ctx);
+            if (!r.valid || !r.isNumber) return;
+            g = r.pixels;
+        } else if (primitiveValue->primitiveType() == CSSPrimitiveValue::CSS_NUMBER) {
+            g = primitiveValue->floatValue(CSSPrimitiveValue::CSS_NUMBER);
+        } else {
+            return;
+        }
+        style->setFlexGrow(qMax(0.0f, static_cast<float>(g)));
+        break;
+    }
+    case CSS_PROP_FLEX_SHRINK: {
+        HANDLE_INITIAL_AND_INHERIT_ON_NONINHERITED_PROPERTY(flexShrink, FlexShrink)
+        if (!primitiveValue) {
+            return;
+        }
+        double s = 1.0;
+        if (primitiveValue->isCalcValue()) {
+            CalcEvalContext ctx{style, m_rootStyle, logicalDpiY, view ? view->visibleWidth() : 0, view ? view->visibleHeight() : 0};
+            CalcResult r = evaluateCalcExpression(static_cast<CSSCalcValueImpl *>(primitiveValue)->expression(), ctx);
+            if (!r.valid || !r.isNumber) return;
+            s = r.pixels;
+        } else if (primitiveValue->primitiveType() == CSSPrimitiveValue::CSS_NUMBER) {
+            s = primitiveValue->floatValue(CSSPrimitiveValue::CSS_NUMBER);
+        } else {
+            return;
+        }
+        style->setFlexShrink(qMax(0.0f, static_cast<float>(s)));
+        break;
+    }
+    case CSS_PROP_FLEX_BASIS: {
+        HANDLE_INITIAL_AND_INHERIT_ON_NONINHERITED_PROPERTY(flexBasis, FlexBasis)
+        if (!primitiveValue) {
+            return;
+        }
+        if (primitiveValue->getIdent() == CSS_VAL_AUTO || primitiveValue->getIdent() == CSS_VAL_CONTENT) {
+            style->setFlexBasis(Length(Auto));
+        } else {
+            bool ok = true;
+            Length b = convertToLength(primitiveValue, style, m_rootStyle, logicalDpiY, &ok, view);
+            if (ok) {
+                style->setFlexBasis(b);
+            }
+        }
+        break;
+    }
+    case CSS_PROP_FLEX: {
+        if (isInherit) {
+            style->setInheritedNoninherited(true);
+            style->setFlexGrow(parentStyle->flexGrow());
+            style->setFlexShrink(parentStyle->flexShrink());
+            style->setFlexBasis(parentStyle->flexBasis());
+        } else if (isInitial) {
+            style->setFlexGrow(RenderStyle::initialFlexGrow());
+            style->setFlexShrink(RenderStyle::initialFlexShrink());
+            style->setFlexBasis(RenderStyle::initialFlexBasis());
+        }
+        break;
+    }
+    case CSS_PROP_ORDER: {
+        HANDLE_INITIAL_AND_INHERIT_ON_NONINHERITED_PROPERTY(order, Order)
+        if (!primitiveValue) {
+            return;
+        }
+        if (primitiveValue->isCalcValue()) {
+            CalcEvalContext ctx{style, m_rootStyle, logicalDpiY, view ? view->visibleWidth() : 0, view ? view->visibleHeight() : 0};
+            CalcResult r = evaluateCalcExpression(static_cast<CSSCalcValueImpl *>(primitiveValue)->expression(), ctx);
+            if (!r.valid || !r.isNumber) return;
+            style->setOrder(qRound(r.pixels));
+        } else if (primitiveValue->primitiveType() == CSSPrimitiveValue::CSS_NUMBER) {
+            style->setOrder(static_cast<int>(primitiveValue->floatValue(CSSPrimitiveValue::CSS_NUMBER)));
+        }
+        break;
+    }
+    case CSS_PROP_ROW_GAP:
+    case CSS_PROP_COLUMN_GAP: {
+        if (isInherit) {
+            style->setInheritedNoninherited(true);
+            if (id == CSS_PROP_ROW_GAP) style->setRowGap(parentStyle->rowGap());
+            else style->setColumnGap(parentStyle->columnGap());
+            return;
+        } else if (isInitial) {
+            if (id == CSS_PROP_ROW_GAP) style->setRowGap(RenderStyle::initialGap());
+            else style->setColumnGap(RenderStyle::initialGap());
+            return;
+        }
+        if (!primitiveValue) {
+            return;
+        }
+        Length g(0, Fixed);
+        if (primitiveValue->getIdent() != CSS_VAL_NORMAL) {
+            bool ok = true;
+            g = convertToLength(primitiveValue, style, m_rootStyle, logicalDpiY, &ok, view);
+            if (!ok) {
+                return;
+            }
+        }
+        if (id == CSS_PROP_ROW_GAP) {
+            style->setRowGap(g);
+        } else {
+            style->setColumnGap(g);
+        }
+        break;
+    }
+    case CSS_PROP_GAP: {
+        if (isInherit) {
+            style->setInheritedNoninherited(true);
+            style->setRowGap(parentStyle->rowGap());
+            style->setColumnGap(parentStyle->columnGap());
+        } else if (isInitial) {
+            style->setRowGap(RenderStyle::initialGap());
+            style->setColumnGap(RenderStyle::initialGap());
+        }
+        break;
+    }
+
+    /* CSS Grid & Modern Visual properties */
+    case CSS_PROP_GRID_TEMPLATE_COLUMNS:
+    case CSS_PROP_GRID_TEMPLATE_ROWS: {
+        if (isInherit) {
+            style->setInheritedNoninherited(true);
+            if (id == CSS_PROP_GRID_TEMPLATE_COLUMNS) {
+                style->accessGridData()->templateColumns = parentStyle->gridData()->templateColumns;
+                style->accessGridData()->autoRepeatColumns = parentStyle->gridData()->autoRepeatColumns;
+                style->accessGridData()->autoFitColumns = parentStyle->gridData()->autoFitColumns;
+                style->accessGridData()->autoRepeatColumnTrack = parentStyle->gridData()->autoRepeatColumnTrack;
+            } else {
+                style->accessGridData()->templateRows = parentStyle->gridData()->templateRows;
+            }
+            return;
+        }
+        if (isInitial) {
+            if (id == CSS_PROP_GRID_TEMPLATE_COLUMNS) {
+                style->accessGridData()->templateColumns.clear();
+                style->accessGridData()->autoRepeatColumns = false;
+            } else {
+                style->accessGridData()->templateRows.clear();
+            }
+            return;
+        }
+        if (value->isRawModernValue()) {
+            CalcEvalContext ctx{style, m_rootStyle, logicalDpiY, view ? view->visibleWidth() : 0, view ? view->visibleHeight() : 0};
+            QVector<GridTrackSize> tracks;
+            bool autoRep = false, autoFit = false;
+            GridTrackSize autoTrack;
+            if (parseGridTrackList(static_cast<CSSRawModernValueImpl *>(value)->rawValue(), ctx, tracks, autoRep, autoFit, autoTrack)) {
+                if (id == CSS_PROP_GRID_TEMPLATE_COLUMNS) {
+                    style->accessGridData()->templateColumns = tracks;
+                    style->accessGridData()->autoRepeatColumns = autoRep;
+                    style->accessGridData()->autoFitColumns = autoFit;
+                    style->accessGridData()->autoRepeatColumnTrack = autoTrack;
+                } else {
+                    style->accessGridData()->templateRows = tracks;
+                }
+            }
+        }
+        break;
+    }
+    case CSS_PROP_GRID_AUTO_COLUMNS:
+    case CSS_PROP_GRID_AUTO_ROWS: {
+        if (isInitial) {
+            if (id == CSS_PROP_GRID_AUTO_COLUMNS) style->accessGridData()->autoColumns = GridTrackSize();
+            else style->accessGridData()->autoRows = GridTrackSize();
+            return;
+        }
+        if (value->isRawModernValue()) {
+            CalcEvalContext ctx{style, m_rootStyle, logicalDpiY, view ? view->visibleWidth() : 0, view ? view->visibleHeight() : 0};
+            GridTrackSize tr;
+            if (parseSingleGridTrack(static_cast<CSSRawModernValueImpl *>(value)->rawValue(), ctx, tr)) {
+                if (id == CSS_PROP_GRID_AUTO_COLUMNS) style->accessGridData()->autoColumns = tr;
+                else style->accessGridData()->autoRows = tr;
+            }
+        }
+        break;
+    }
+    case CSS_PROP_GRID_AUTO_FLOW: {
+        if (isInitial) {
+            style->accessGridData()->autoFlow = GAF_ROW;
+            return;
+        }
+        if (value->isRawModernValue()) {
+            QString s = static_cast<CSSRawModernValueImpl *>(value)->rawValue().toLower();
+            bool col = s.contains(QLatin1String("column"));
+            bool dense = s.contains(QLatin1String("dense"));
+            style->accessGridData()->autoFlow = col ? (dense ? GAF_COLUMN_DENSE : GAF_COLUMN)
+                                                    : (dense ? GAF_ROW_DENSE : GAF_ROW);
+        }
+        break;
+    }
+    case CSS_PROP_GRID_COLUMN:
+    case CSS_PROP_GRID_ROW: {
+        if (isInitial) {
+            if (id == CSS_PROP_GRID_COLUMN) {
+                style->accessGridData()->colStart = style->accessGridData()->colEnd = style->accessGridData()->colSpan = 0;
+            } else {
+                style->accessGridData()->rowStart = style->accessGridData()->rowEnd = style->accessGridData()->rowSpan = 0;
+            }
+            return;
+        }
+        if (value->isRawModernValue()) {
+            int s = 0, e = 0, sp = 0;
+            if (parseGridLineShorthand(static_cast<CSSRawModernValueImpl *>(value)->rawValue(), s, e, sp)) {
+                if (id == CSS_PROP_GRID_COLUMN) {
+                    style->accessGridData()->colStart = s;
+                    style->accessGridData()->colEnd = e;
+                    style->accessGridData()->colSpan = sp;
+                } else {
+                    style->accessGridData()->rowStart = s;
+                    style->accessGridData()->rowEnd = e;
+                    style->accessGridData()->rowSpan = sp;
+                }
+            }
+        }
+        break;
+    }
+    case CSS_PROP_GRID_COLUMN_START:
+    case CSS_PROP_GRID_COLUMN_END:
+    case CSS_PROP_GRID_ROW_START:
+    case CSS_PROP_GRID_ROW_END: {
+        if (value->isRawModernValue()) {
+            int line = 0, sp = 0;
+            if (parseGridLineSingle(static_cast<CSSRawModernValueImpl *>(value)->rawValue(), line, sp)) {
+                if (id == CSS_PROP_GRID_COLUMN_START) { style->accessGridData()->colStart = line; if (sp > 0) style->accessGridData()->colSpan = sp; }
+                else if (id == CSS_PROP_GRID_COLUMN_END) { style->accessGridData()->colEnd = line; if (sp > 0) style->accessGridData()->colSpan = sp; }
+                else if (id == CSS_PROP_GRID_ROW_START) { style->accessGridData()->rowStart = line; if (sp > 0) style->accessGridData()->rowSpan = sp; }
+                else { style->accessGridData()->rowEnd = line; if (sp > 0) style->accessGridData()->rowSpan = sp; }
+            }
+        }
+        break;
+    }
+    case CSS_PROP_JUSTIFY_ITEMS:
+    case CSS_PROP_JUSTIFY_SELF: {
+        if (isInitial) {
+            if (id == CSS_PROP_JUSTIFY_ITEMS) style->accessGridData()->justifyItems = AI_STRETCH;
+            else style->accessGridData()->justifySelf = AI_AUTO;
+            return;
+        }
+        if (isInherit) {
+            style->setInheritedNoninherited(true);
+            if (id == CSS_PROP_JUSTIFY_ITEMS) style->accessGridData()->justifyItems = parentStyle->gridData()->justifyItems;
+            else style->accessGridData()->justifySelf = parentStyle->gridData()->justifySelf;
+            return;
+        }
+        if (!primitiveValue) return;
+        EAlignItems a = (id == CSS_PROP_JUSTIFY_ITEMS) ? AI_STRETCH : AI_AUTO;
+        switch (primitiveValue->getIdent()) {
+        case CSS_VAL_AUTO:       a = AI_AUTO; break;
+        case CSS_VAL_STRETCH:    a = AI_STRETCH; break;
+        case CSS_VAL_FLEX_START:
+        case CSS_VAL_START:
+        case CSS_VAL_LEFT:       a = AI_FLEX_START; break;
+        case CSS_VAL_FLEX_END:
+        case CSS_VAL_END:
+        case CSS_VAL_RIGHT:      a = AI_FLEX_END; break;
+        case CSS_VAL_CENTER:     a = AI_CENTER; break;
+        case CSS_VAL_BASELINE:   a = AI_BASELINE; break;
+        default: return;
+        }
+        if (id == CSS_PROP_JUSTIFY_ITEMS) style->accessGridData()->justifyItems = a;
+        else style->accessGridData()->justifySelf = a;
+        break;
+    }
+    case CSS_PROP_BOX_SHADOW: {
+        if (isInitial) {
+            style->setBoxShadow(nullptr);
+            return;
+        }
+        if (isInherit) {
+            style->setInheritedNoninherited(true);
+            style->setBoxShadow(parentStyle->boxShadow() ? new BoxShadowData(*parentStyle->boxShadow()) : nullptr);
+            return;
+        }
+        if (value->isRawModernValue()) {
+            CalcEvalContext ctx{style, m_rootStyle, logicalDpiY, view ? view->visibleWidth() : 0, view ? view->visibleHeight() : 0};
+            BoxShadowData *head = nullptr;
+            if (parseCSSBoxShadow(static_cast<CSSRawModernValueImpl *>(value)->rawValue(), ctx, head)) {
+                style->setBoxShadow(head);
+            }
+        }
+        break;
+    }
+    case CSS_PROP_OBJECT_FIT: {
+        if (isInitial) {
+            style->setObjectFit(OF_FILL);
+            return;
+        }
+        if (isInherit) {
+            style->setInheritedNoninherited(true);
+            style->setObjectFit(parentStyle->objectFit());
+            return;
+        }
+        if (!primitiveValue) return;
+        switch (primitiveValue->getIdent()) {
+        case CSS_VAL_FILL:       style->setObjectFit(OF_FILL); break;
+        case CSS_VAL_CONTAIN:    style->setObjectFit(OF_CONTAIN); break;
+        case CSS_VAL_COVER:      style->setObjectFit(OF_COVER); break;
+        case CSS_VAL_NONE:       style->setObjectFit(OF_NONE); break;
+        case CSS_VAL_SCALE_DOWN: style->setObjectFit(OF_SCALE_DOWN); break;
+        default: break;
+        }
+        break;
+    }
+    case CSS_PROP_OBJECT_POSITION:
+    case CSS_PROP_TRANSFORM_ORIGIN: {
+        if (isInitial) {
+            if (id == CSS_PROP_OBJECT_POSITION) style->setObjectPosition(Length(50.0, Percent), Length(50.0, Percent));
+            else style->setTransformOrigin(Length(50.0, Percent), Length(50.0, Percent));
+            return;
+        }
+        if (value->isRawModernValue()) {
+            QString raw = static_cast<CSSRawModernValueImpl *>(value)->rawValue().trimmed();
+            QStringList toks = raw.split(QLatin1Char(' '), Qt::SkipEmptyParts);
+            CalcEvalContext ctx{style, m_rootStyle, logicalDpiY, view ? view->visibleWidth() : 0, view ? view->visibleHeight() : 0};
+            auto parsePosToken = [&](const QString &tok, bool isX) -> Length {
+                QString tl = tok.toLower();
+                if (tl == QLatin1String("center")) return Length(50.0, Percent);
+                if (isX && tl == QLatin1String("left")) return Length(0.0, Percent);
+                if (isX && tl == QLatin1String("right")) return Length(100.0, Percent);
+                if (!isX && tl == QLatin1String("top")) return Length(0.0, Percent);
+                if (!isX && tl == QLatin1String("bottom")) return Length(100.0, Percent);
+                QString expr = isCalcFunctionText(tok) ? tok : (QStringLiteral("calc(") + tok + QLatin1Char(')'));
+                CalcResult r = evaluateCalcExpression(expr, ctx);
+                return r.valid ? r.toLength() : Length(50.0, Percent);
+            };
+            Length px = toks.size() >= 1 ? parsePosToken(toks[0], true) : Length(50.0, Percent);
+            Length py = toks.size() >= 2 ? parsePosToken(toks[1], false) : Length(50.0, Percent);
+            if (id == CSS_PROP_OBJECT_POSITION) style->setObjectPosition(px, py);
+            else style->setTransformOrigin(px, py);
+        }
+        break;
+    }
+    case CSS_PROP_TRANSFORM: {
+        if (isInitial) {
+            style->setTransforms(QVector<TransformOp>());
+            return;
+        }
+        if (isInherit) {
+            style->setInheritedNoninherited(true);
+            style->setTransforms(parentStyle->transforms());
+            return;
+        }
+        if (value->isRawModernValue()) {
+            CalcEvalContext ctx{style, m_rootStyle, logicalDpiY, view ? view->visibleWidth() : 0, view ? view->visibleHeight() : 0};
+            QVector<TransformOp> ops;
+            if (parseCSSTransform(static_cast<CSSRawModernValueImpl *>(value)->rawValue(), ctx, ops)) {
+                style->setTransforms(ops);
+            }
+        }
+        break;
+    }
     default:
         applySVGRule(id, value);
         return;
@@ -4713,6 +5361,13 @@ void CSSStyleSelector::mapBackgroundImage(BackgroundLayer *layer, DOM::CSSValueI
         return;
     }
     CSSPrimitiveValueImpl *primitiveValue = static_cast<CSSPrimitiveValueImpl *>(value);
+    if (primitiveValue->isGradientValue()) {
+        CSSGradientData grad;
+        if (parseCSSGradient(static_cast<CSSGradientValueImpl *>(primitiveValue)->expression(), style, grad)) {
+            layer->setBackgroundGradient(grad);
+        }
+        return;
+    }
     layer->setBackgroundImage(static_cast<CSSImageValueImpl *>(primitiveValue)->requestCssImage(element->document()));
 }
 

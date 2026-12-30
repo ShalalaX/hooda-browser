@@ -69,6 +69,8 @@ public:
 
     void setProperty(const DOMString &propertyName, const DOMString &value, const DOMString &priority);
     DOMString removeProperty(const DOMString &propertyName);
+    bool removeCustomProperty(const QString &name, DOM::DOMString *old = nullptr);
+    bool getCustomPropertyPriority(const QString &name) const;
 
     // add a whole, unparsed property
     virtual void setProperty(const DOMString &propertyString);
@@ -85,7 +87,7 @@ public:
     bool parseString(const DOMString &string, bool = false) override;
 
     CSSValueImpl *getPropertyCSSValue(const DOMString &propertyName) const;
-    DOMString getPropertyValue(const DOMString &propertyName) const;
+    virtual DOMString getPropertyValue(const DOMString &propertyName) const;
     DOMString getPropertyPriority(const DOMString &propertyName) const;
 
     virtual CSSValueImpl *getPropertyCSSValue(int propertyID) const;
@@ -144,6 +146,26 @@ public:
         return false;
     }
     virtual bool isImplicitInitialValue() const
+    {
+        return false;
+    }
+    virtual bool isCalcValue() const
+    {
+        return false;
+    }
+    virtual bool isCustomPropertyValue() const
+    {
+        return false;
+    }
+    virtual bool isVarPendingValue() const
+    {
+        return false;
+    }
+    virtual bool isRawModernValue() const
+    {
+        return false;
+    }
+    virtual bool isGradientValue() const
     {
         return false;
     }
@@ -353,6 +375,158 @@ public:
     {
         return true;
     }
+};
+
+// Represents a CSS math function: calc(...), min(...), max(...), clamp(...)
+class CSSCalcValueImpl : public CSSPrimitiveValueImpl
+{
+public:
+    explicit CSSCalcValueImpl(const QString &expression)
+        : CSSPrimitiveValueImpl(), m_expression(expression)
+    {
+        m_type = CSSPrimitiveValue::CSS_CALC;
+    }
+    virtual ~CSSCalcValueImpl() {}
+
+    bool isCalcValue() const override
+    {
+        return true;
+    }
+    const QString &expression() const
+    {
+        return m_expression;
+    }
+    DOM::DOMString cssText() const override
+    {
+        return DOM::DOMString(m_expression);
+    }
+
+private:
+    QString m_expression;
+};
+
+// Represents a CSS custom property declaration (--foo: rawValue)
+class CSSCustomPropertyValueImpl : public CSSValueImpl
+{
+public:
+    CSSCustomPropertyValueImpl(const QString &name, const QString &rawValue)
+        : m_name(name), m_rawValue(rawValue)
+    {}
+    virtual ~CSSCustomPropertyValueImpl() {}
+
+    unsigned short cssValueType() const override
+    {
+        return CSSValue::CSS_CUSTOM;
+    }
+    bool isCustomPropertyValue() const override
+    {
+        return true;
+    }
+    const QString &name() const
+    {
+        return m_name;
+    }
+    const QString &rawValue() const
+    {
+        return m_rawValue;
+    }
+    DOM::DOMString cssText() const override
+    {
+        return DOM::DOMString(m_rawValue);
+    }
+
+private:
+    QString m_name;
+    QString m_rawValue;
+};
+
+// Represents a standard CSS declaration whose value contains var(...) and must be resolved at style-compute time
+class CSSVarPendingValueImpl : public CSSValueImpl
+{
+public:
+    explicit CSSVarPendingValueImpl(const QString &rawValue)
+        : m_rawValue(rawValue)
+    {}
+    virtual ~CSSVarPendingValueImpl() {}
+
+    unsigned short cssValueType() const override
+    {
+        return CSSValue::CSS_CUSTOM;
+    }
+    bool isVarPendingValue() const override
+    {
+        return true;
+    }
+    const QString &rawValue() const
+    {
+        return m_rawValue;
+    }
+    DOM::DOMString cssText() const override
+    {
+        return DOM::DOMString(m_rawValue);
+    }
+
+private:
+    QString m_rawValue;
+};
+
+// Represents a modern multi-token CSS value (grid-template-*, box-shadow, transform, etc.)
+class CSSRawModernValueImpl : public CSSValueImpl
+{
+public:
+    explicit CSSRawModernValueImpl(const QString &rawValue)
+        : m_rawValue(rawValue)
+    {}
+    virtual ~CSSRawModernValueImpl() {}
+
+    unsigned short cssValueType() const override
+    {
+        return CSSValue::CSS_CUSTOM;
+    }
+    bool isRawModernValue() const override
+    {
+        return true;
+    }
+    const QString &rawValue() const
+    {
+        return m_rawValue;
+    }
+    DOM::DOMString cssText() const override
+    {
+        return DOM::DOMString(m_rawValue);
+    }
+
+private:
+    QString m_rawValue;
+};
+
+// Represents a CSS linear-gradient(...) or radial-gradient(...) background-image
+class CSSGradientValueImpl : public CSSPrimitiveValueImpl
+{
+public:
+    explicit CSSGradientValueImpl(const QString &expr)
+        : CSSPrimitiveValueImpl(), m_expr(expr)
+    {
+        m_type = CSSPrimitiveValue::CSS_STRING;
+        m_value.string = nullptr;
+    }
+    virtual ~CSSGradientValueImpl() {}
+
+    bool isGradientValue() const override
+    {
+        return true;
+    }
+    const QString &expression() const
+    {
+        return m_expr;
+    }
+    DOM::DOMString cssText() const override
+    {
+        return DOM::DOMString(m_expr);
+    }
+
+private:
+    QString m_expr;
 };
 
 class CounterImpl : public khtml::Shared<CounterImpl>

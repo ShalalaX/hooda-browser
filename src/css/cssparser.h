@@ -25,6 +25,7 @@
 #include <QString>
 #include <QColor>
 #include <QVector>
+#include <deque>
 #include <dom/dom_string.h>
 #include <misc/htmlnames.h>
 #include <wtf/Vector.h>
@@ -113,6 +114,10 @@ public:
         ++m_current;
         return current();
     }
+    Value *valueAt(int i)
+    {
+        return (i >= 0 && i < m_values.size()) ? &m_values[i] : nullptr;
+    }
 private:
     QVector<Value> m_values;
     int m_current;
@@ -128,6 +133,7 @@ public:
     DOM::CSSRuleImpl *parseRule(DOM::CSSStyleSheetImpl *sheet, const DOM::DOMString &string);
     bool parseValue(DOM::CSSStyleDeclarationImpl *decls, int id, const DOM::DOMString &string,
                     bool _important);
+    bool parseValueForStyleSelector(int propId, const DOM::DOMString &string, bool _important, DOM::DocumentImpl *doc);
     bool parseDeclaration(DOM::CSSStyleDeclarationImpl *decls, const DOM::DOMString &string);
     bool parseMediaQuery(DOM::MediaListImpl *queries, const DOM::DOMString &string);
     QList<DOM::CSSSelector *> parseSelectorList(DOM::DocumentImpl *doc, const DOM::DOMString &string);
@@ -234,10 +240,18 @@ private:
 
     bool parseBorderImage(int propId, bool important);
     bool parseBorderRadius(bool important);
+    bool parseFlexShorthand(bool important);
+    bool parseFlexFlowShorthand(bool important);
+    bool parseGapShorthand(bool important);
+    bool parseVarPendingValue(int propId, bool important);
 
     static bool validUnit(Value *value, int unitflags, bool strict);
+    static bool isCalcToken(const Value *value);
+    static bool isVarToken(const Value *value);
+    static CSSPrimitiveValueImpl *createLengthOrCalcPrimitive(Value *value);
 
 public:
+    QString m_currentCustomPropName;
     bool strict;
     bool important;
     unsigned int id;
@@ -291,6 +305,17 @@ private:
     int yyTok;
     int yy_start;
     WTF::Vector<LocalName> boundLocalNames;
+
+    struct SyntheticToken {
+        int token = 0;
+        ParseString str{nullptr, 0};
+    };
+    QVector<SyntheticToken> m_syntheticTokens;
+    int m_syntheticPos = 0;
+    std::deque<QVector<unsigned short>> m_syntheticBufs;
+
+    ParseString internSyntheticString(const QString &s);
+    ParseString internSyntheticSlice(const unsigned short *ptr, int len);
 };
 
 } // namespace

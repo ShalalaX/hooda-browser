@@ -3082,7 +3082,12 @@ yyreduce:
 
     {
         QString str = qString((yyvsp[(1) - (2)].string));
-        (yyval.prop_id) = getPropertyID(str.toLower().toLatin1(), str.length());
+        if (str.startsWith(QLatin1String("--"))) {
+            static_cast<CSSParser *>(parser)->m_currentCustomPropName = str;
+            (yyval.prop_id) = CSS_PROP__NEONEXUS_CUSTOM_PROP;
+        } else {
+            (yyval.prop_id) = getPropertyID(str.toLower().toLatin1(), str.length());
+        }
     }
     break;
 

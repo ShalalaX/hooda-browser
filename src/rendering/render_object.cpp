@@ -30,6 +30,8 @@
 #include "rendering/render_list.h"
 #include "rendering/render_canvas.h"
 #include "rendering/render_block.h"
+#include "rendering/render_flex.h"
+#include "rendering/render_grid.h"
 #include "rendering/render_arena.h"
 #include "rendering/render_layer.h"
 #include "rendering/render_line.h"
@@ -147,6 +149,14 @@ RenderObject *RenderObject::createObject(DOM::NodeImpl *node,  RenderStyle *styl
         break;
     case TABLE_CAPTION:
         o = new(arena) RenderBlock(node);
+        break;
+    case FLEX:
+    case INLINE_FLEX:
+        o = new(arena) RenderFlex(node);
+        break;
+    case GRID:
+    case INLINE_GRID:
+        o = new(arena) RenderGrid(node);
         break;
     }
     return o;
@@ -2246,7 +2256,7 @@ void RenderObject::setStyle(RenderStyle *style)
         oldStyle->deref();
     }
 
-    setShouldPaintBackgroundOrBorder(m_style->hasBorder() || m_style->hasBackground());
+    setShouldPaintBackgroundOrBorder(m_style->hasBorder() || m_style->hasBackground() || m_style->boxShadow() != nullptr);
 
     m_hasFirstLine = (style->getPseudoStyle(RenderStyle::FIRST_LINE) != nullptr);
     if (m_parent) {

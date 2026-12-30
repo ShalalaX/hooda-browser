@@ -218,8 +218,14 @@ void RenderImage::paint(PaintInfo &paintInfo, int _tx, int _ty)
     _tx += m_x;
     _ty += m_y;
 
-    if ((_ty > paintInfo.r.bottom()) || (_ty + m_height <= paintInfo.r.top())) {
+    const bool hasXform = style()->hasTransform();
+    if (!hasXform && ((_ty > paintInfo.r.bottom()) || (_ty + m_height <= paintInfo.r.top()))) {
         return;
+    }
+
+    if (hasXform) {
+        paintInfo.p->save();
+        applyStyleTransform(paintInfo.p, _tx, _ty);
     }
 
     if (shouldPaintBackgroundOrBorder()) {
@@ -227,6 +233,9 @@ void RenderImage::paint(PaintInfo &paintInfo, int _tx, int _ty)
     }
 
     if (!canvas()->printImages()) {
+        if (hasXform) {
+            paintInfo.p->restore();
+        }
         return;
     }
 
@@ -320,30 +329,81 @@ void RenderImage::paint(PaintInfo &paintInfo, int _tx, int _ty)
             m_imagePainter->setSize(QSize(contentWidth(), contentHeight()));
         }
 
-        // Now, figure out the rectangle to paint (in painter coordinates), by interesting us with the painting clip rectangle.
-        int x = _tx + leftBorder + leftPad;
-        int y = _ty + topBorder + topPad;
-        QRect imageGeom   = QRect(0, 0, contentWidth(), contentHeight());
+        // Now, figure out the rectangle to paint (in painter coordinates), honoring object-fit, object-position, and border-radius.
+        const int x = _tx + leftBorder + leftPad;
+        const int y = _ty + topBorder + topPad;
+        const int boxW = contentWidth();
+        const int boxH = contentHeight();
+        const EObjectFit fit = style()->objectFit();
+        const bool hasClipRadius = style()->hasBorderRadius();
 
-        QRect clipPortion = paintInfo.r.translated(-x, -y);
-        imageGeom &= clipPortion;
+        if (fit != OF_FILL || hasClipRadius) {
+            paintInfo.p->save();
+            if (hasClipRadius) {
+                QPainterPath rpath = borderRadiusClipPath(
+                    style()->backgroundLayers(), _tx, _ty, width(), height(),
+                    leftBorder, borderRight(), topBorder, borderBottom(),
+                    leftPad, paddingRight(), topPad, paddingBottom());
+                if (!rpath.isEmpty()) {
+                    paintInfo.p->setRenderHint(QPainter::Antialiasing, true);
+                    paintInfo.p->setClipPath(rpath, Qt::IntersectClip);
+                } else {
+                    paintInfo.p->setClipRect(QRect(x, y, boxW, boxH), Qt::IntersectClip);
+                }
+            } else {
+                paintInfo.p->setClipRect(QRect(x, y, boxW, boxH), Qt::IntersectClip);
+            }
 
-        QPoint destPos = QPoint(x + imageGeom.x(), y + imageGeom.y());
+            const QSize natSize = i->image()->size();
+            const double iw = qMax(1, natSize.width());
+            const double ih = qMax(1, natSize.height());
+            int destW = boxW;
+            int destH = boxH;
 
-        // If we're scaling, reset the painters transform, and apply it ourselves; though
-        // being careful not apply the translation to the source rect.
-        if (scaled) {
-            paintInfo.p->resetTransform();
-            destPos   = painterTransform.map(destPos);
-            imageGeom = painterTransform.mapRect(imageGeom).translated(-scaledRect.topLeft());
-        }
+            if (fit == OF_CONTAIN || fit == OF_COVER || fit == OF_SCALE_DOWN) {
+                const double scaleX = double(boxW) / iw;
+                const double scaleY = double(boxH) / ih;
+                double scale = (fit == OF_COVER) ? qMax(scaleX, scaleY) : qMin(scaleX, scaleY);
+                if (fit == OF_SCALE_DOWN) {
+                    scale = qMin(1.0, scale);
+                }
+                destW = qMax(1, static_cast<int>(std::round(iw * scale)));
+                destH = qMax(1, static_cast<int>(std::round(ih * scale)));
+            } else if (fit == OF_NONE) {
+                destW = natSize.width();
+                destH = natSize.height();
+            }
 
-        m_imagePainter->paint(destPos.x(), destPos.y(), paintInfo.p,
-                              imageGeom.x(),     imageGeom.y(),
-                              imageGeom.width(), imageGeom.height());
+            const int ox = style()->objectPositionX().width(boxW - destW);
+            const int oy = style()->objectPositionY().width(boxH - destH);
+            const int drawX = x + ox;
+            const int drawY = y + oy;
 
-        if (scaled) {
-            paintInfo.p->setTransform(painterTransform);
+            m_imagePainter->setSize(QSize(destW, destH));
+            m_imagePainter->paint(drawX, drawY, paintInfo.p, 0, 0, destW, destH);
+            paintInfo.p->restore();
+        } else {
+            QRect imageGeom = QRect(0, 0, boxW, boxH);
+            QRect clipPortion = paintInfo.r.translated(-x, -y);
+            imageGeom &= clipPortion;
+
+            QPoint destPos = QPoint(x + imageGeom.x(), y + imageGeom.y());
+
+            // If we're scaling, reset the painters transform, and apply it ourselves; though
+            // being careful not apply the translation to the source rect.
+            if (scaled) {
+                paintInfo.p->resetTransform();
+                destPos   = painterTransform.map(destPos);
+                imageGeom = painterTransform.mapRect(imageGeom).translated(-scaledRect.topLeft());
+            }
+
+            m_imagePainter->paint(destPos.x(), destPos.y(), paintInfo.p,
+                                  imageGeom.x(),     imageGeom.y(),
+                                  imageGeom.width(), imageGeom.height());
+
+            if (scaled) {
+                paintInfo.p->setTransform(painterTransform);
+            }
         }
 
     }
@@ -370,6 +430,10 @@ void RenderImage::paint(PaintInfo &paintInfo, int _tx, int _ty)
                                   QBrush(style()->palette().color(QPalette::Active, QPalette::Highlight),
                                          Qt::Dense4Pattern));
         }
+    }
+
+    if (hasXform) {
+        paintInfo.p->restore();
     }
 }
 
