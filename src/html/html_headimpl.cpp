@@ -480,7 +480,8 @@ bool HTMLScriptElementImpl::isValidScript() const
                  type.compare("application/x-javascript") != 0 &&
                  type.compare("application/x-ecmascript") != 0 &&
                  type.compare("application/javascript") != 0 &&
-                 type.compare("application/ecmascript") != 0);
+                 type.compare("application/ecmascript") != 0 &&
+                 type.compare("module") != 0);
 
     /*
         Mozilla 1.5 doesn't accept jscript or ecmascript, but WinIE 6 does.

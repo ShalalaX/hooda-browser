@@ -100,6 +100,7 @@ public:
 
     qint64 elapsedMs() const { return m_clock.elapsed(); }
     bool isExecutionTimedOut() const;
+    QString currentScriptUrl() const { return m_currentScriptUrl; }
 
     static JSClassID nodeClassId();
 
@@ -135,6 +136,7 @@ private:
     QVector<FetchEntry *> m_fetches;
     QVector<ListenerRecord> m_listeners;
     QHash<QString, QString> m_sessionStorage;
+    QString m_currentScriptUrl;
 };
 
 } // namespace JS

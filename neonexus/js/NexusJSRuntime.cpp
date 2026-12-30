@@ -51,6 +51,9 @@ ConsoleHub &ConsoleHub::instance() {
 }
 
 void ConsoleHub::emitLog(KHTMLPart *part, const QString &level, const QString &message) {
+    if (qEnvironmentVariableIsSet("NEONEXUS_DEBUG_JS")) {
+        qWarning("JS [%s] %s", qPrintable(level), qPrintable(message));
+    }
     Q_EMIT messageLogged(part, level, message);
 }
 
@@ -850,7 +853,16 @@ static JSValue jsNodeAddEventListener(JSContext *ctx, JSValueConst thisVal, int 
     if (!n) n = docImplFromCtx(ctx);
     if (!rt || !n || argc < 2 || !JS_IsFunction(ctx, argv[1])) return JS_UNDEFINED;
     const QString type = jsToQString(ctx, argv[0]);
-    bool capture = (argc >= 3) ? (JS_ToBool(ctx, argv[2]) != 0) : false;
+    bool capture = false;
+    if (argc >= 3) {
+        if (JS_IsObject(argv[2])) {
+            JSValue c = JS_GetPropertyStr(ctx, argv[2], "capture");
+            capture = (JS_ToBool(ctx, c) != 0);
+            JS_FreeValue(ctx, c);
+        } else {
+            capture = (JS_ToBool(ctx, argv[2]) != 0);
+        }
+    }
     rt->registerEventListener(n, type, argv[1], capture);
     return JS_UNDEFINED;
 }
@@ -1017,6 +1029,46 @@ static JSValue jsDocGetProp(JSContext *ctx, JSValueConst, int magic) {
         return qStringToJS(ctx, QString());
     }
     case 8: return qStringToJS(ctx, rt->part() ? rt->part()->url().host() : QString());
+    case 9: return JS_GetGlobalObject(ctx); // defaultView
+    case 10: { // currentScript
+        const QString curUrl = rt->currentScriptUrl();
+        WTF::PassRefPtr<DOM::NodeListImpl> scripts = doc->getElementsByTagName(DOM::DOMString("script"));
+        if (scripts && scripts->length() > 0) {
+            // Try matching by src first; otherwise return last <script> element
+            for (int i = static_cast<int>(scripts->length()) - 1; i >= 0; --i) {
+                DOM::NodeImpl *n = scripts->item(i);
+                if (n && n->isElementNode()) {
+                    const QString srcAttr = static_cast<DOM::ElementImpl *>(n)->getAttribute(ATTR_SRC).string();
+                    if (!curUrl.isEmpty() && !srcAttr.isEmpty() &&
+                        (curUrl == srcAttr || curUrl.endsWith(srcAttr) || doc->completeURL(srcAttr) == curUrl)) {
+                        return rt->wrapNode(n);
+                    }
+                }
+            }
+            if (curUrl.isEmpty() || curUrl == (rt->part() ? rt->part()->url().toString() : QString())) {
+                return rt->wrapNode(scripts->item(scripts->length() - 1));
+            }
+        }
+        JSValue stub = JS_NewObject(ctx);
+        JS_SetPropertyStr(ctx, stub, "src", qStringToJS(ctx, curUrl));
+        JS_SetPropertyStr(ctx, stub, "tagName", qStringToJS(ctx, QStringLiteral("SCRIPT")));
+        return stub;
+    }
+    case 11: { WTF::PassRefPtr<DOM::NodeListImpl> l = doc->getElementsByTagName(DOM::DOMString("script")); return nodeListToJSArray(ctx, l.get()); }
+    case 12: { WTF::PassRefPtr<DOM::NodeListImpl> l = doc->getElementsByTagName(DOM::DOMString("form")); return nodeListToJSArray(ctx, l.get()); }
+    case 13: { WTF::PassRefPtr<DOM::NodeListImpl> l = doc->getElementsByTagName(DOM::DOMString("img")); return nodeListToJSArray(ctx, l.get()); }
+    case 14: { WTF::PassRefPtr<DOM::NodeListImpl> l = doc->getElementsByTagName(DOM::DOMString("a")); return nodeListToJSArray(ctx, l.get()); }
+    case 15: {
+        JSValue global = JS_GetGlobalObject(ctx);
+        JSValue loc = JS_GetPropertyStr(ctx, global, "location");
+        JS_FreeValue(ctx, global);
+        return loc;
+    }
+    case 16: return qStringToJS(ctx, QStringLiteral("CSS1Compat"));
+    case 17: return qStringToJS(ctx, QStringLiteral("visible"));
+    case 18: return JS_FALSE;
+    case 19: return qStringToJS(ctx, QStringLiteral("UTF-8"));
+    case 20: return JS_NewArray(ctx); // styleSheets
     default: return JS_UNDEFINED;
     }
 }
@@ -1106,6 +1158,19 @@ static const JSCFunctionListEntry g_documentFuncs[] = {
     JS_CGETSET_MAGIC_DEF("activeElement", jsDocGetProp, nullptr, 6),
     JS_CGETSET_MAGIC_DEF("cookie", jsDocGetProp, jsDocSetProp, 7),
     JS_CGETSET_MAGIC_DEF("domain", jsDocGetProp, nullptr, 8),
+    JS_CGETSET_MAGIC_DEF("defaultView", jsDocGetProp, nullptr, 9),
+    JS_CGETSET_MAGIC_DEF("currentScript", jsDocGetProp, nullptr, 10),
+    JS_CGETSET_MAGIC_DEF("scripts", jsDocGetProp, nullptr, 11),
+    JS_CGETSET_MAGIC_DEF("forms", jsDocGetProp, nullptr, 12),
+    JS_CGETSET_MAGIC_DEF("images", jsDocGetProp, nullptr, 13),
+    JS_CGETSET_MAGIC_DEF("links", jsDocGetProp, nullptr, 14),
+    JS_CGETSET_MAGIC_DEF("location", jsDocGetProp, nullptr, 15),
+    JS_CGETSET_MAGIC_DEF("compatMode", jsDocGetProp, nullptr, 16),
+    JS_CGETSET_MAGIC_DEF("visibilityState", jsDocGetProp, nullptr, 17),
+    JS_CGETSET_MAGIC_DEF("hidden", jsDocGetProp, nullptr, 18),
+    JS_CGETSET_MAGIC_DEF("characterSet", jsDocGetProp, nullptr, 19),
+    JS_CGETSET_MAGIC_DEF("charset", jsDocGetProp, nullptr, 19),
+    JS_CGETSET_MAGIC_DEF("styleSheets", jsDocGetProp, nullptr, 20),
     JS_CFUNC_DEF("getElementById", 1, jsDocGetElementById),
     JS_CFUNC_DEF("querySelector", 1, jsDocQuerySelector),
     JS_CFUNC_DEF("querySelectorAll", 1, jsDocQuerySelectorAll),
@@ -1238,6 +1303,23 @@ static const char *kWebBootstrapJS = R"JS(
         proto.dispatchEvent = function(ev) {
             return true;
         };
+        proto.getContext = function(type) {
+            if (String(type).toLowerCase() === '2d') {
+                return {
+                    canvas: this,
+                    fillStyle: '#000000', strokeStyle: '#000000', lineWidth: 1, font: '10px sans-serif',
+                    save() {}, restore() {}, scale() {}, rotate() {}, translate() {}, transform() {}, setTransform() {},
+                    clearRect() {}, fillRect() {}, strokeRect() {}, beginPath() {}, closePath() {},
+                    moveTo() {}, lineTo() {}, arc() {}, rect() {}, fill() {}, stroke() {}, clip() {},
+                    fillText() {}, strokeText() {}, measureText(t) { return { width: String(t || '').length * 7 }; },
+                    drawImage() {}, createImageData(w, h) { return { width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }; },
+                    getImageData(x, y, w, h) { return { width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }; },
+                    putImageData() {}
+                };
+            }
+            return null;
+        };
+        proto.toDataURL = function() { return 'data:image/png;base64,'; };
     }
 
     // 2. Modern URLSearchParams & URL
@@ -2018,11 +2100,14 @@ QVariant Runtime::evaluate(const QString &filename, int /*baseLine*/, const QStr
     const QByteArray src = code.toUtf8();
     const QByteArray fname = (filename.isEmpty() ? QStringLiteral("<inline>") : filename).toUtf8();
 
+    const QString prevScriptUrl = m_currentScriptUrl;
+    m_currentScriptUrl = filename;
     m_evalGuard.start();
     m_evalGuardActive = true;
     JSValue val = JS_Eval(m_ctx, src.constData(), static_cast<size_t>(src.size()),
                           fname.constData(), JS_EVAL_TYPE_GLOBAL);
     m_evalGuardActive = false;
+    m_currentScriptUrl = prevScriptUrl;
 
     if (JS_IsException(val)) {
         reportException(filename.isEmpty() ? QStringLiteral("<script>") : filename);
@@ -2099,8 +2184,16 @@ void Runtime::registerEventListener(DOM::NodeImpl *target, const QString &type,
                                     JSValueConst callback, bool useCapture) {
     if (!m_ctx || !target) return;
     JSValue dup = JS_DupValue(m_ctx, callback);
-    auto *domListener = new CallbackEventListener(this, target, dup);
-    target->addEventListener(DOM::EventName::fromString(DOM::DOMString(type)), domListener, useCapture);
+    DOM::EventListener *domListener = nullptr;
+    auto *doc = docImplFromCtx(m_ctx);
+    // Lifecycle events on document/window are dispatched directly via dispatchWindowEvent()
+    // so we avoid double-firing with KHTML's internal DOM event table.
+    const bool isWindowLifecycle = (target == doc &&
+        (type == QLatin1String("DOMContentLoaded") || type == QLatin1String("load")));
+    if (!isWindowLifecycle) {
+        domListener = new CallbackEventListener(this, target, dup);
+        target->addEventListener(DOM::EventName::fromString(DOM::DOMString(type)), domListener, useCapture);
+    }
 
     ListenerRecord rec;
     rec.target = target;
@@ -2118,8 +2211,10 @@ void Runtime::unregisterEventListener(DOM::NodeImpl *target, const QString &type
         const auto &rec = m_listeners[i];
         if (rec.target == target && rec.eventType == type && rec.useCapture == useCapture &&
             JS_VALUE_GET_PTR(rec.callback) == JS_VALUE_GET_PTR(callback)) {
-            target->removeEventListener(DOM::EventName::fromString(DOM::DOMString(type)),
-                                        rec.domListener, useCapture);
+            if (rec.domListener) {
+                target->removeEventListener(DOM::EventName::fromString(DOM::DOMString(type)),
+                                            rec.domListener, useCapture);
+            }
             JS_FreeValue(m_ctx, rec.callback);
             m_listeners.removeAt(i);
         }
@@ -2208,21 +2303,51 @@ void Runtime::invokeInlineHandler(DOM::NodeImpl *target, const QString &code,
 void Runtime::dispatchWindowEvent(const QString &eventName) {
     if (!m_ctx) return;
     auto *doc = docImplFromCtx(m_ctx);
+    // Snapshot callbacks first in case a listener adds/removes listeners during iteration
+    QVector<JSValue> cbs;
     for (int i = 0; i < m_listeners.size(); ++i) {
         if (m_listeners[i].eventType == eventName && m_listeners[i].target == doc) {
-            JSValue cb = JS_DupValue(m_ctx, m_listeners[i].callback);
-            JSValue ev = JS_NewObject(m_ctx);
-            JS_SetPropertyStr(m_ctx, ev, "type", qStringToJS(m_ctx, eventName));
-            JSValue global = JS_GetGlobalObject(m_ctx);
-            JSValue r = JS_Call(m_ctx, cb, global, 1, &ev);
-            if (JS_IsException(r)) reportException(eventName);
-            JS_FreeValue(m_ctx, r);
-            JS_FreeValue(m_ctx, global);
-            JS_FreeValue(m_ctx, ev);
-            JS_FreeValue(m_ctx, cb);
+            cbs.append(JS_DupValue(m_ctx, m_listeners[i].callback));
         }
     }
+    JSValue global = JS_GetGlobalObject(m_ctx);
+    for (JSValue cb : cbs) {
+        JSValue ev = JS_NewObject(m_ctx);
+        JS_SetPropertyStr(m_ctx, ev, "type", qStringToJS(m_ctx, eventName));
+        JS_SetPropertyStr(m_ctx, ev, "target", JS_DupValue(m_ctx, m_documentObj));
+        JS_SetPropertyStr(m_ctx, ev, "currentTarget", JS_DupValue(m_ctx, global));
+        m_evalGuard.start();
+        m_evalGuardActive = true;
+        JSValue r = JS_Call(m_ctx, cb, global, 1, &ev);
+        m_evalGuardActive = false;
+        if (JS_IsException(r)) reportException(eventName);
+        JS_FreeValue(m_ctx, r);
+        JS_FreeValue(m_ctx, ev);
+        JS_FreeValue(m_ctx, cb);
+    }
+
+    // Also invoke window.onload = fn when dispatching "load"
+    if (eventName == QLatin1String("load")) {
+        JSValue onloadFn = JS_GetPropertyStr(m_ctx, global, "onload");
+        if (JS_IsFunction(m_ctx, onloadFn)) {
+            JSValue ev = JS_NewObject(m_ctx);
+            JS_SetPropertyStr(m_ctx, ev, "type", qStringToJS(m_ctx, eventName));
+            m_evalGuard.start();
+            m_evalGuardActive = true;
+            JSValue r = JS_Call(m_ctx, onloadFn, global, 1, &ev);
+            m_evalGuardActive = false;
+            if (JS_IsException(r)) reportException(QStringLiteral("window.onload"));
+            JS_FreeValue(m_ctx, r);
+            JS_FreeValue(m_ctx, ev);
+        }
+        JS_FreeValue(m_ctx, onloadFn);
+    }
+
+    JS_FreeValue(m_ctx, global);
     pumpMicrotasks();
+    if (doc) {
+        doc->updateRendering();
+    }
 }
 
 int Runtime::createTimer(JSValueConst callback, int delayMs, bool repeating) {

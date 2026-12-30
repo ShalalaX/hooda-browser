@@ -650,16 +650,36 @@ body { margin: 0; padding: 0; background: #ffffff; }
         }
 
         // Verify <iframe> loads cleanly without crashing KHTMLPart::createPart/connectToChildPart
+        // AND verify DOMContentLoaded, document.currentScript, document.defaultView, and canvas.getContext()
         part->begin(QUrl(QStringLiteral("about:hooda-iframe-test")));
-        part->write(QStringLiteral("<!DOCTYPE html><html><body><div id='wrap'>Before</div><iframe id='fr' src='about:blank' width='200' height='80'></iframe></body></html>"));
+        part->write(QStringLiteral(R"HTML(<!DOCTYPE html><html><body>
+            <div id="dcl-out">pending</div>
+            <iframe id="fr" src="about:blank" width="200" height="80"></iframe>
+            <script>
+                const hasCS = Boolean(document.currentScript);
+                const hasDV = (document.defaultView === window);
+                const hasGC = (typeof document.createElement('canvas').getContext === 'function');
+                document.addEventListener('DOMContentLoaded', () => {
+                    document.getElementById('dcl-out').textContent = `DCL:${hasCS}:${hasDV}:${hasGC}`;
+                }, { passive: true });
+            </script>
+        </body></html>)HTML"));
         part->end();
         app.processEvents();
         part->view()->layout();
         app.processEvents();
 
+        auto *dclDoc = static_cast<DOM::DocumentImpl *>(part->document().handle());
+        auto *dclEl = dclDoc ? dclDoc->getElementById("dcl-out") : nullptr;
+        const QString dclTxt = dclEl ? dclEl->textContent().string() : QString();
+        if (dclTxt != QLatin1String("DCL:true:true:true")) {
+            std::fprintf(stderr, "FAIL: DOMContentLoaded / currentScript / defaultView check failed: '%s'\n", qPrintable(dclTxt));
+            return 1;
+        }
+
         extMgr.removeExtension(extId);
         extMgr.setStorageRoot(prevRoot);
-        std::printf("PASS: Hooda WebExtensions Engine (MV3 manifest, CSS+JS injection, chrome/browser.storage, i18n, DNR blocking, AMO/Chrome Store URLs, <iframe> safety)\n");
+        std::printf("PASS: Hooda WebExtensions Engine, <iframe> safety, and DOMContentLoaded/currentScript/defaultView JS lifecycle\n");
     }
 
     // 8. Verify about:settings tab opens cleanly (including About Hooda portrait & Extensions section)
@@ -713,6 +733,13 @@ int main(int argc, char *argv[]) {
         initialUrl = NeoNexus::BrowserSettings::instance().resolveAddressInput(args.first());
     }
     const bool isPrivate = parser.isSet(privateOpt);
+    if (qEnvironmentVariableIsSet("NEONEXUS_DEBUG_JS")) {
+        QObject::connect(&NeoNexus::JS::ConsoleHub::instance(), &NeoNexus::JS::ConsoleHub::messageLogged,
+                         &app, [](KHTMLPart *, const QString &level, const QString &msg) {
+            std::printf("JS [%s] %s\n", level.toUtf8().constData(), msg.toUtf8().constData());
+            std::fflush(stdout);
+        });
+    }
     NeoNexus::BrowserWindow window(initialUrl, isPrivate);
 
     const bool wantPagePng = parser.isSet(renderOut);

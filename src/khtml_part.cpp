@@ -67,6 +67,7 @@ using namespace DOM;
 
 #include <kacceleratormanager.h>
 #include "ecma/kjs_proxy.h"
+#include <NexusJSRuntime.h>
 #include "ecma/kjs_window.h"
 #include "ecma/kjs_events.h"
 #include "khtml_settings.h"
@@ -2293,6 +2294,9 @@ void KHTMLPart::slotFinishedParsing()
 {
     d->m_doc->setParsing(false);
     d->m_doc->dispatchHTMLEvent(EventImpl::KHTML_CONTENTLOADED_EVENT, true, false);
+    if (d->m_frame && d->m_frame->m_jscript && d->m_frame->m_jscript->nexusRuntime()) {
+        d->m_frame->m_jscript->nexusRuntime()->dispatchWindowEvent(QStringLiteral("DOMContentLoaded"));
+    }
     checkEmitLoadEvent();
     disconnect(d->m_doc, SIGNAL(finishedParsing()), this, SLOT(slotFinishedParsing()));
 
@@ -2519,6 +2523,9 @@ void KHTMLPart::checkCompleted()
     }
 
     checkEmitLoadEvent(); // if we didn't do it before
+    if (d->m_frame && d->m_frame->m_jscript && d->m_frame->m_jscript->nexusRuntime()) {
+        d->m_frame->m_jscript->nexusRuntime()->dispatchWindowEvent(QStringLiteral("load"));
+    }
 
     bool pendingAction = false;
 
