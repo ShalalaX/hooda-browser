@@ -59,7 +59,8 @@ jobs:
           mkdir -p packaging/windows/dist
           cp build-win/app/NeoNexus.exe packaging/windows/dist/
 
-          windeployqt-qt6 --release --no-translations --no-opengl-sw \
+          WINDEPLOYQT=$(command -v windeployqt-qt6 || command -v windeployqt6 || command -v windeployqt)
+          "$WINDEPLOYQT" --release --no-translations --no-opengl-sw \
             packaging/windows/dist/NeoNexus.exe
 
           # Bundle all transitive UCRT64 runtime DLLs so the .exe runs on any clean Windows PC

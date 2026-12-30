@@ -47,7 +47,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if HAVE_GETPAGESIZE
+#if HAVE_GETPAGESIZE && !defined(_WIN32)
 #include <unistd.h>
 #define POOL_SIZE qMax(8192u, 2*( unsigned ) getpagesize())
 #else
