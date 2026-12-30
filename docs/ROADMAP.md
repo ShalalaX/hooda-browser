@@ -28,18 +28,19 @@ Neo Nexus continues **KHTML** as a standalone, independent C++17 web browser eng
 
 ---
 
-## Phase 2 — Modern JavaScript Engine (QuickJS-ng) *(Next)*
+## Phase 2 — Modern JavaScript Engine (NexusJS / QuickJS-ng) & Modern UI (Complete — `v0.2.0`)
 
-**Goal:** Execute modern ES2023+ JavaScript reliably on real-world web pages (including JS-gated search engines and modern web apps).
+**Goal:** Execute modern ES2023+/ES2024 JavaScript natively with zero V8/SpiderMonkey/JSC and deliver a modern browser shell & Settings UI.
 
-- [ ] Define an engine-agnostic `NeoNexus::JS::Runtime` interface
-- [ ] Integrate **QuickJS-ng** (small, fast, ES2023+ C engine, zero V8/SpiderMonkey dependency)
-- [ ] Port core Web APIs & DOM bindings (`window`, `document`, `Element`, `Node`, `EventTarget`, `fetch`, `XMLHttpRequest`, `console`, `setTimeout`/`setInterval`, `Promise` microtasks, `MutationObserver`, `localStorage`)
-- [ ] Retire legacy KJS once parity and modern test coverage are achieved
+- [x] Integrate **QuickJS-ng** (MIT C, ES2023+/ES2024) as `libneonexus_quickjs.a`
+- [x] Build **NexusJS** (`neonexus/js/NexusJSRuntime.{h,cpp}`) wired into `KJSProxy` with live toggle vs legacy KJS
+- [x] Implement core Web APIs & live DOM bindings (`document`, `Element`, `querySelector`/`All`, `innerHTML`, `classList`, `style`/`dataset` Proxies, `addEventListener`, `fetch()`, `XMLHttpRequest`, `URL`/`URLSearchParams`, `TextEncoder`/`TextDecoder`, `crypto.randomUUID()`, `localStorage`/`sessionStorage`, `setTimeout`/`setInterval`/`requestAnimationFrame`, `Promise` microtask pumping, `console.*`)
+- [x] Redesign Neo Nexus desktop UI (Dark/Light/System themes, pill omnibox with HTTPS lock & bookmark star, Bookmarks Bar, modern sidebar-navigated in-tab Settings page `about:settings`, and DevTools Console REPL `Cmd+Option+I`)
+- [ ] Expand Web API coverage (`Canvas2D` bindings in NexusJS, `MutationObserver` live callbacks, ES Modules `<script type="module">`, `WebSocket`)
 
 ---
 
-## Phase 3 — Modern CSS & HTML5
+## Phase 3 — Modern CSS & HTML5 *(Next)*
 
 **Goal:** Bring layout, styling, and parsing into the modern web era.
 

@@ -4,6 +4,8 @@ add_executable(neo-nexus MACOSX_BUNDLE
     BrowserWindow.cpp
     Settings.h
     Settings.cpp
+    SettingsPage.h
+    SettingsPage.cpp
     SettingsDialog.h
     SettingsDialog.cpp
     NeoNexus.icns
@@ -20,8 +22,8 @@ set_target_properties(neo-nexus PROPERTIES
     MACOSX_BUNDLE_ICON_FILE "NeoNexus.icns"
     MACOSX_BUNDLE_GUI_IDENTIFIER "org.neonexus.browser"
     MACOSX_BUNDLE_BUNDLE_NAME "Neo Nexus"
-    MACOSX_BUNDLE_BUNDLE_VERSION "0.1.0"
-    MACOSX_BUNDLE_SHORT_VERSION_STRING "0.1.0"
+    MACOSX_BUNDLE_BUNDLE_VERSION "0.2.0"
+    MACOSX_BUNDLE_SHORT_VERSION_STRING "0.2.0"
 )
 
 target_link_libraries(neo-nexus PRIVATE

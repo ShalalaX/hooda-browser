@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 
-project(NeoNexus VERSION 0.1.0 LANGUAGES C CXX)
+project(NeoNexus VERSION 0.2.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -23,8 +23,11 @@ find_package(ZLIB REQUIRED)
 option(NEONEXUS_BUILD_ENGINE "Build Neo Nexus KHTML rendering engine" ON)
 option(NEONEXUS_BUILD_BROWSER "Build Neo Nexus desktop browser shell" ON)
 
-# Phase 1a: Standalone KJS + WTF runtime
+# Phase 1a: Standalone KJS + WTF runtime (legacy fallback)
 include(cmake/NeoNexusKJS.cmake)
+
+# Phase 2: NexusJS modern ES2023+ runtime (QuickJS-ng, zero V8/SpiderMonkey/JSC)
+include(cmake/NeoNexusQuickJS.cmake)
 
 # Phase 1b: Decoupled KHTML engine (Qt 6, zero KF5)
 if(NEONEXUS_BUILD_ENGINE)

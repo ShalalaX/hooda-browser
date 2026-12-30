@@ -2,7 +2,7 @@
 
 **Neo Nexus** is an independent, open-source C++17 web browser engine and native macOS desktop browser continuing the legacy of KDE's **KHTML** and **KJS**—running natively on **Qt 6** with **zero Gecko, zero Chromium/Blink, and zero KDE Frameworks**.
 
-> **Status:** Active early prototype (`v0.1.0`) — builds and runs natively on macOS (Apple Silicon `arm64`), renders real-world websites, supports interactive web forms, tabbed browsing, and a persistent Settings dialog, and packages into a standalone signed `.dmg`.
+> **Status:** Active prototype (`v0.2.0`) — builds and runs natively on macOS (Apple Silicon `arm64`), runs modern **ES2023+/ES2024 JavaScript (NexusJS / QuickJS-ng)**, features a redesigned modern browser UI with an in-tab Settings page (`about:settings`), Bookmarks Bar, and DevTools Console REPL, renders real websites, and packages into a standalone signed `.dmg`.
 
 ---
 
@@ -12,20 +12,20 @@ Nearly every mainstream browser today relies on Chromium/Blink or Gecko (or WebK
 
 ---
 
-## What Works Today (`v0.1.0`)
+## What Works Today (`v0.2.0`)
 
-- **Independent Rendering Engine (`libneonexus_engine.a`)**: All 345 KHTML HTML, DOM, CSS, SVG, and image-decoding translation units compiled natively in C++17 on Qt 6 (Apple Silicon `arm64`), with embedded user-agent stylesheets (`html4.css`, `quirks.css`, `presentational.css`).
-- **Standalone JavaScript Engine (`libneonexus_kjs.a`)**: Vendored KJS + WTF (`third_party/kjs/`) patched for Apple Silicon (`WTF_PLATFORM_ARM64`), supporting baseline DOM scripting.
-- **Zero-KF5 Qt 6 Platform Layer (`neonexus/compat/`)**:
-  - `KIO::TransferJob` implemented over `QNetworkAccessManager` (HTTPS/TLS, redirects, `GET`/`POST`, `Accept`/`Accept-Language` headers, and built-in error pages).
-  - `KCookieServer` backed by a shared `QNetworkCookieJar`.
-  - Pure Qt 6 replacements/shims for `KParts`, `KConfig`, `KLocalizedString`, `KMessageBox`, `KLineEdit`/`KTextEdit`, `KCompletionBox`, and optional stubs for `KWallet`/`Sonnet`/`Phonon`.
-- **Desktop Browser Shell (`app/Neo Nexus.app`)**:
-  - Multi-tab browsing, back/forward history, reload/stop, progress bar, hover URL status bar, and a toggleable **Page Source / DOM** inspector dock.
-  - **Smart Address & Search Bar**: Automatically distinguishes URLs, `about:` pages, local files, and search queries.
-  - **Persistent Settings Dialog (`⚙ Settings` / `Cmd+,`)**: Configure Startup/Home page, New Tab behavior (Welcome / Blank / Custom URL), Default Search Engine (*DuckDuckGo Fast HTML*, *Bing*, *Wikipedia*, *Google*, *DuckDuckGo JS*, *Brave Search*, or *Custom `%s`*), JavaScript toggle, auto-load images, default page zoom, and one-click cookie clearing.
-  - **Interactive Form Inputs & macOS Dark Mode Support**: Redirected `<input>`, `<textarea>`, `<select>`, and `<button>` controls handle mouse-click focus, typing, Backspace, and form submission with a standard light web palette so inputs never render black-on-black in macOS Dark Mode.
-  - **Headless Testing & Rendering**: Built-in `--self-test` and `--render-png <file> [url]` CLI flags for automated verification.
+- **NexusCore Rendering Engine (`libneonexus_engine.a`)**: All 345 KHTML HTML, DOM, CSS, SVG, and image-decoding translation units compiled natively in C++17 on Qt 6 (Apple Silicon `arm64`), with embedded user-agent stylesheets (`html4.css`, `quirks.css`, `presentational.css`).
+- **NexusJS Modern JavaScript Runtime (`neonexus/js/` + `third_party/quickjs-ng/`)**: Full **ES6–ES2024** support powered by MIT-licensed **QuickJS-ng** (zero V8, SpiderMonkey, or JavaScriptCore):
+  - `let`/`const`, arrow functions, classes & private fields, destructuring, template literals, `Promise`, `async`/`await` microtask pumping, `Map`/`Set`, `Proxy`, `BigInt`.
+  - Web APIs: `fetch()` & `XMLHttpRequest` over Qt 6 `QNetworkAccessManager`, `URL`/`URLSearchParams`, `TextEncoder`/`TextDecoder`, `atob`/`btoa`, `crypto.getRandomValues` & `crypto.randomUUID()`, `performance.now()`, `setTimeout`/`setInterval`/`requestAnimationFrame`, `localStorage`/`sessionStorage`, `console.*`, `location`, `navigator`, `Event`/`CustomEvent`.
+  - Live DOM bindings: `document.getElementById`/`querySelector`/`querySelectorAll`/`createElement`, `innerHTML`/`textContent`, `classList`, live `style` & `dataset` Proxies, `addEventListener`/`removeEventListener`, inline event handlers, and form `.value`/`.checked`/`.click()`/`.submit()`.
+  - Legacy KJS (`third_party/kjs/`) remains selectable in Settings for comparison.
+- **Redesigned Modern Browser UI (`app/Neo Nexus.app`)**:
+  - Sleek **Neo Nexus Dark**, **Crisp Light**, and **System** themes, rounded pill omnibox with HTTPS lock indicator & one-click Bookmark star (`☆`/`★`), toggleable **Bookmarks Bar**, and rounded tab strip.
+  - **Modern In-Tab Settings Page (`about:settings` / `Cmd+,`)**: Sidebar-navigated preferences (*Appearance*, *Home & New Tabs*, *Search Engine*, *NexusJS & Engine*, *Privacy & Data*, *Bookmarks*, *About Neo Nexus*) with instant live auto-save.
+  - **DevTools Drawer (`>_ DevTools` / `Cmd+Option+I`)**: Live color-coded JS Console + interactive **NexusJS ES2023+ REPL**, plus DOM/Source inspector.
+  - **Interactive Form Inputs & macOS Dark Mode Support**: Redirected `<input>`, `<textarea>`, `<select>`, and `<button>` controls handle mouse-click focus, typing, Backspace, and form submission cleanly.
+  - **Headless Testing & Rendering**: Built-in `--self-test`, `--render-png`, and `--render-window-png` CLI flags.
 - **Verified Live Sites**: Tested end-to-end with rendered screenshots on **DuckDuckGo (Fast HTML)**, **Wikipedia** (articles, images, and search redirects), **Bing Search**, **Hacker News**, **Example.com**, and **Google's homepage**.
 
 ---
@@ -100,10 +100,10 @@ Produces a self-contained, ad-hoc signed `NeoNexus-0.1.0-arm64.dmg` bundling all
 
 ## Roadmap Snapshot
 
-1. **Phase 1 — Standalone Qt 6 & Zero-KF5 Bringup** *(Complete)*
-2. **Phase 2 — Modern JavaScript Engine (`QuickJS-ng`)** *(Next)*
-3. **Phase 3 — Modern CSS (`var()`, Flexbox, Grid) & HTML5**
-4. **Phase 4 — Multi-Process Architecture & OS Sandboxing**
+1. **Phase 1 — Standalone Qt 6 & Zero-KF5 Bringup** *(Complete — `v0.1.0`)*
+2. **Phase 2 — NexusJS Modern JavaScript (`QuickJS-ng` ES2023+) & Modern UI/Settings** *(Complete — `v0.2.0`)*
+3. **Phase 3 — Modern CSS (`var()`, `calc()`, Flexbox, Grid) & HTML5** *(Next)*
+4. **Phase 4 — Multi-Process Tabs & OS Sandboxing over IPC**
 
 Read the full plan in [docs/ROADMAP.md](docs/ROADMAP.md).
 

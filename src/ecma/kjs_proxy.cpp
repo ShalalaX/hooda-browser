@@ -20,6 +20,7 @@
  */
 
 #include "kjs_proxy.h"
+#include "NexusJSRuntime.h"
 
 #include "kjs_window.h"
 #include "kjs_events.h"
@@ -46,6 +47,7 @@ int KJSProxy::s_count = 0;
 KJSProxy::KJSProxy(khtml::ChildFrame *frame)
 {
     m_script = nullptr;
+    m_nexusJs = nullptr;
     m_frame = frame;
     m_debugEnabled = false;
     m_running = 0;
@@ -57,6 +59,10 @@ KJSProxy::KJSProxy(khtml::ChildFrame *frame)
 
 KJSProxy::~KJSProxy()
 {
+    if (m_nexusJs) {
+        delete m_nexusJs;
+        m_nexusJs = nullptr;
+    }
     if (m_script) {
         //qCDebug(KHTML_LOG) << "KJSProxy::~KJSProxyImpl clearing global object " << m_script->globalObject().imp();
         // This allows to delete the global-object properties, like all the protos
@@ -90,10 +96,27 @@ KJSProxy::~KJSProxy()
 #endif
 }
 
+NeoNexus::JS::Runtime *KJSProxy::nexusRuntime()
+{
+    if (!m_nexusJs && m_frame) {
+        m_nexusJs = new NeoNexus::JS::Runtime(qobject_cast<KHTMLPart *>(m_frame->m_part.data()));
+    }
+    return m_nexusJs;
+}
+
 QVariant KJSProxy::evaluate(QString filename, int baseLine,
                             const QString &str, const DOM::Node &n, Completion *completion)
 {
     ++m_running;
+    // Use NexusJS (QuickJS-ng ES2023+) when enabled
+    if (NeoNexus::JS::isNexusJSEnabled() && m_frame && m_frame->m_part) {
+        QVariant res = nexusRuntime()->evaluate(filename, baseLine, str, n.handle());
+        if (completion) {
+            *completion = Completion(KJS::Normal);
+        }
+        --m_running;
+        return res;
+    }
     // evaluate code. Returns the JS return value or an invalid QVariant
     // if there was none, an error occurred or the type couldn't be converted.
 
@@ -158,18 +181,18 @@ bool KJSProxy::isRunningScript()
 }
 
 // Implementation of the debug() function
-class TestFunctionImp : public JSObject
+class TestFunctionImp : public KJS::JSObject
 {
 public:
-    TestFunctionImp() : JSObject() {}
+    TestFunctionImp() : KJS::JSObject() {}
     bool implementsCall() const override
     {
         return true;
     }
-    JSValue *callAsFunction(ExecState *exec, JSObject *thisObj, const List &args) override;
+    KJS::JSValue *callAsFunction(ExecState *exec, KJS::JSObject *thisObj, const List &args) override;
 };
 
-JSValue *TestFunctionImp::callAsFunction(ExecState *exec, JSObject * /*thisObj*/, const List &args)
+KJS::JSValue *TestFunctionImp::callAsFunction(ExecState *exec, KJS::JSObject * /*thisObj*/, const List &args)
 {
     fprintf(stderr, "--> %s\n", args[0]->toString(exec).ascii());
     return jsUndefined();
@@ -177,6 +200,9 @@ JSValue *TestFunctionImp::callAsFunction(ExecState *exec, JSObject * /*thisObj*/
 
 void KJSProxy::clear()
 {
+    if (m_nexusJs) {
+        m_nexusJs->clear();
+    }
     // clear resources allocated by the interpreter, and make it ready to be used by another page
     // We have to keep it, so that the Window object for the part remains the same.
     // (we used to delete and re-create it, previously)
@@ -218,6 +244,9 @@ void KJSProxy::clear()
 
 DOM::EventListener *KJSProxy::createHTMLEventHandler(QString sourceUrl, QString name, QString code, DOM::NodeImpl *node, bool svg)
 {
+    if (NeoNexus::JS::isNexusJSEnabled() && m_frame && m_frame->m_part) {
+        return nexusRuntime()->createHTMLEventHandler(sourceUrl, name, code, node);
+    }
     initScript();
 
 #ifdef KJS_DEBUGGER

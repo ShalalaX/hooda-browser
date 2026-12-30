@@ -1,0 +1,2117 @@
+#include "NexusJSRuntime.h"
+
+#include <khtml_part.h>
+#include <khtmlview.h>
+#include <kio/jobclasses.h>
+#include <css/css_valueimpl.h>
+#include <dom/dom2_events.h>
+#include <dom/html_document.h>
+#include <html/html_documentimpl.h>
+#include <html/html_elementimpl.h>
+#include <html/html_formimpl.h>
+#include <xml/dom2_eventsimpl.h>
+#include <xml/dom_docimpl.h>
+#include <xml/dom_elementimpl.h>
+#include <xml/dom_nodeimpl.h>
+#include <xml/dom_textimpl.h>
+
+#include <QApplication>
+#include <QByteArray>
+#include <QInputDialog>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QMessageBox>
+#include <QNetworkAccessManager>
+#include <QNetworkCookie>
+#include <QNetworkCookieJar>
+#include <QNetworkReply>
+#include <QNetworkRequest>
+#include <QRandomGenerator>
+#include <QScreen>
+#include <QSettings>
+#include <QThread>
+#include <QTimer>
+#include <QUrl>
+
+#include <atomic>
+#include <cstring>
+
+namespace NeoNexus {
+namespace JS {
+
+static std::atomic<bool> g_nexusJsEnabled{true};
+static JSClassID g_nodeClassId = 0;
+
+ConsoleHub &ConsoleHub::instance() {
+    static ConsoleHub hub;
+    return hub;
+}
+
+void ConsoleHub::emitLog(KHTMLPart *part, const QString &level, const QString &message) {
+    Q_EMIT messageLogged(part, level, message);
+}
+
+bool isNexusJSEnabled() {
+    return g_nexusJsEnabled.load();
+}
+
+void setNexusJSEnabled(bool enabled) {
+    g_nexusJsEnabled.store(enabled);
+}
+
+JSClassID Runtime::nodeClassId() {
+    return g_nodeClassId;
+}
+
+// ---- Helpers ----
+
+static QString jsToQString(JSContext *ctx, JSValueConst val) {
+    size_t len = 0;
+    const char *s = JS_ToCStringLen(ctx, &len, val);
+    if (!s) return QString();
+    QString out = QString::fromUtf8(s, static_cast<int>(len));
+    JS_FreeCString(ctx, s);
+    return out;
+}
+
+static JSValue qStringToJS(JSContext *ctx, const QString &str) {
+    const QByteArray utf8 = str.toUtf8();
+    return JS_NewStringLen(ctx, utf8.constData(), static_cast<size_t>(utf8.size()));
+}
+
+static Runtime *rtFromCtx(JSContext *ctx) {
+    return static_cast<Runtime *>(JS_GetContextOpaque(ctx));
+}
+
+static DOM::DocumentImpl *docImplFromCtx(JSContext *ctx) {
+    Runtime *rt = rtFromCtx(ctx);
+    if (!rt || !rt->part()) return nullptr;
+    return static_cast<DOM::DocumentImpl *>(rt->part()->document().handle());
+}
+
+static DOM::HTMLDocumentImpl *htmlDocFromCtx(JSContext *ctx) {
+    DOM::DocumentImpl *doc = docImplFromCtx(ctx);
+    return (doc && doc->isHTMLDocument()) ? static_cast<DOM::HTMLDocumentImpl *>(doc) : nullptr;
+}
+
+static int interruptHandler(JSContext *, void *opaque) {
+    auto *rt = static_cast<Runtime *>(opaque);
+    return (rt && rt->isExecutionTimedOut()) ? 1 : 0;
+}
+
+static void nodeFinalizer(JSRuntime *, JSValue val) {
+    auto *node = static_cast<DOM::NodeImpl *>(JS_GetOpaque(val, g_nodeClassId));
+    if (node) {
+        node->deref();
+    }
+}
+
+static JSClassDef g_nodeClassDef = {
+    "NexusDOMNode",
+    nodeFinalizer,
+    nullptr,
+    nullptr,
+    nullptr
+};
+
+// ---- DOM EventListener Bridges ----
+
+class CallbackEventListener : public DOM::EventListener {
+public:
+    CallbackEventListener(Runtime *rt, DOM::NodeImpl *target, JSValue callback)
+        : m_rt(rt), m_target(target), m_callback(callback) {}
+
+    void handleEvent(DOM::Event &evt) override {
+        if (m_rt && m_rt->context()) {
+            m_rt->invokeListener(m_target, m_callback, evt);
+        }
+    }
+
+private:
+    QPointer<Runtime> m_rt;
+    DOM::NodeImpl *m_target = nullptr;
+    JSValue m_callback = JS_UNDEFINED;
+};
+
+class InlineEventListener : public DOM::EventListener {
+public:
+    InlineEventListener(Runtime *rt, DOM::NodeImpl *target, const QString &code, const QString &url)
+        : m_rt(rt), m_target(target), m_code(code), m_url(url) {}
+
+    void handleEvent(DOM::Event &evt) override {
+        if (m_rt) {
+            m_rt->invokeInlineHandler(m_target, m_code, m_url, evt);
+        }
+    }
+
+private:
+    QPointer<Runtime> m_rt;
+    DOM::NodeImpl *m_target = nullptr;
+    QString m_code;
+    QString m_url;
+};
+
+// ---- Native JS Callbacks: Console, Timers, Fetch, Encoding, Storage ----
+
+static JSValue jsConsoleLogImpl(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv, int magic) {
+    static const char *levels[] = { "log", "info", "warn", "error", "debug" };
+    const QString level = QLatin1String(levels[(magic >= 0 && magic < 5) ? magic : 0]);
+    QStringList parts;
+    for (int i = 0; i < argc; ++i) {
+        if (JS_IsObject(argv[i]) && !JS_IsFunction(ctx, argv[i])) {
+            JSValue j = JS_JSONStringify(ctx, argv[i], JS_UNDEFINED, JS_UNDEFINED);
+            if (!JS_IsException(j) && JS_IsString(j)) {
+                parts.append(jsToQString(ctx, j));
+                JS_FreeValue(ctx, j);
+                continue;
+            }
+            JS_FreeValue(ctx, j);
+        }
+        parts.append(jsToQString(ctx, argv[i]));
+    }
+    if (auto *rt = rtFromCtx(ctx)) {
+        rt->logConsole(level, parts.join(QLatin1Char(' ')));
+    }
+    return JS_UNDEFINED;
+}
+
+static JSValue jsSetTimerImpl(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv, int repeating) {
+    auto *rt = rtFromCtx(ctx);
+    if (!rt || argc < 1) return JS_NewInt32(ctx, 0);
+
+    JSValue cb = JS_UNDEFINED;
+    if (JS_IsFunction(ctx, argv[0])) {
+        cb = JS_DupValue(ctx, argv[0]);
+    } else {
+        const QString code = jsToQString(ctx, argv[0]);
+        const QByteArray wrapped = QStringLiteral("(function(){ %1 })").arg(code).toUtf8();
+        cb = JS_Eval(ctx, wrapped.constData(), static_cast<size_t>(wrapped.size()),
+                     "<timer>", JS_EVAL_TYPE_GLOBAL);
+        if (JS_IsException(cb)) {
+            rt->reportException(QStringLiteral("setTimeout"));
+            return JS_NewInt32(ctx, 0);
+        }
+    }
+
+    int32_t delay = 0;
+    if (argc >= 2) {
+        JS_ToInt32(ctx, &delay, argv[1]);
+    }
+    int id = rt->createTimer(cb, qMax(0, delay), repeating != 0);
+    JS_FreeValue(ctx, cb);
+    return JS_NewInt32(ctx, id);
+}
+
+static JSValue jsClearTimer(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    auto *rt = rtFromCtx(ctx);
+    if (rt && argc >= 1) {
+        int32_t id = 0;
+        if (JS_ToInt32(ctx, &id, argv[0]) == 0) {
+            rt->cancelTimer(id);
+        }
+    }
+    return JS_UNDEFINED;
+}
+
+static JSValue jsPerformanceNow(JSContext *ctx, JSValueConst, int, JSValueConst *) {
+    auto *rt = rtFromCtx(ctx);
+    return JS_NewFloat64(ctx, rt ? static_cast<double>(rt->elapsedMs()) : 0.0);
+}
+
+static JSValue jsAtob(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (argc < 1) return qStringToJS(ctx, QString());
+    QByteArray raw = QByteArray::fromBase64(jsToQString(ctx, argv[0]).toLatin1());
+    return JS_NewStringLen(ctx, raw.constData(), static_cast<size_t>(raw.size()));
+}
+
+static JSValue jsBtoa(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (argc < 1) return qStringToJS(ctx, QString());
+    QByteArray b64 = jsToQString(ctx, argv[0]).toLatin1().toBase64();
+    return JS_NewStringLen(ctx, b64.constData(), static_cast<size_t>(b64.size()));
+}
+
+static JSValue jsCryptoRandomBytes(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (argc < 1) return JS_UNDEFINED;
+    size_t offset = 0, byteLen = 0, bpe = 0;
+    JSValue buf = JS_GetTypedArrayBuffer(ctx, argv[0], &offset, &byteLen, &bpe);
+    if (JS_IsException(buf)) return JS_EXCEPTION;
+    size_t totalSize = 0;
+    uint8_t *ptr = JS_GetArrayBuffer(ctx, &totalSize, buf);
+    if (ptr && offset + byteLen <= totalSize) {
+        auto *rng = QRandomGenerator::system();
+        for (size_t i = 0; i < byteLen; ++i) {
+            ptr[offset + i] = static_cast<uint8_t>(rng->bounded(256));
+        }
+    }
+    JS_FreeValue(ctx, buf);
+    return JS_DupValue(ctx, argv[0]);
+}
+
+static JSValue jsNativeFetch(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    auto *rt = rtFromCtx(ctx);
+    if (!rt || argc < 6) return JS_UNDEFINED;
+    const QString url = jsToQString(ctx, argv[0]);
+    const QString method = jsToQString(ctx, argv[1]);
+    const QString headersJson = jsToQString(ctx, argv[2]);
+    QByteArray body;
+    if (!JS_IsNull(argv[3]) && !JS_IsUndefined(argv[3])) {
+        body = jsToQString(ctx, argv[3]).toUtf8();
+    }
+    rt->startFetch(url, method, headersJson, body, argv[4], argv[5]);
+    return JS_UNDEFINED;
+}
+
+static QString originKey(JSContext *ctx) {
+    auto *rt = rtFromCtx(ctx);
+    if (!rt || !rt->part()) return QStringLiteral("default");
+    const QUrl u = rt->part()->url();
+    if (!u.host().isEmpty()) {
+        return QStringLiteral("%1_%2_%3").arg(u.scheme(), u.host()).arg(u.port(0));
+    }
+    return QStringLiteral("local");
+}
+
+static JSValue jsStorageGet(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv, int isLocal) {
+    if (argc < 1) return JS_NULL;
+    const QString key = jsToQString(ctx, argv[0]);
+    if (isLocal) {
+        QSettings s(QStringLiteral("NeoNexus"), QStringLiteral("LocalStorage"));
+        const QString fullKey = originKey(ctx) + QLatin1Char('/') + key;
+        if (!s.contains(fullKey)) return JS_NULL;
+        return qStringToJS(ctx, s.value(fullKey).toString());
+    }
+    Q_UNUSED(key);
+    return JS_NULL;
+}
+
+static JSValue jsStorageSet(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv, int isLocal) {
+    if (argc < 2) return JS_UNDEFINED;
+    if (isLocal) {
+        QSettings s(QStringLiteral("NeoNexus"), QStringLiteral("LocalStorage"));
+        s.setValue(originKey(ctx) + QLatin1Char('/') + jsToQString(ctx, argv[0]),
+                   jsToQString(ctx, argv[1]));
+    }
+    return JS_UNDEFINED;
+}
+
+static JSValue jsStorageRemove(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv, int isLocal) {
+    if (argc < 1) return JS_UNDEFINED;
+    if (isLocal) {
+        QSettings s(QStringLiteral("NeoNexus"), QStringLiteral("LocalStorage"));
+        s.remove(originKey(ctx) + QLatin1Char('/') + jsToQString(ctx, argv[0]));
+    }
+    return JS_UNDEFINED;
+}
+
+static JSValue jsStorageClear(JSContext *ctx, JSValueConst, int, JSValueConst *, int isLocal) {
+    if (isLocal) {
+        QSettings s(QStringLiteral("NeoNexus"), QStringLiteral("LocalStorage"));
+        s.beginGroup(originKey(ctx));
+        s.remove(QString());
+        s.endGroup();
+    }
+    return JS_UNDEFINED;
+}
+
+static JSValue jsWindowAlert(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    const QString msg = argc > 0 ? jsToQString(ctx, argv[0]) : QString();
+    auto *rt = rtFromCtx(ctx);
+    if (rt) rt->logConsole(QStringLiteral("info"), QStringLiteral("[alert] ") + msg);
+    if (QApplication::platformName() != QLatin1String("offscreen")) {
+        QMessageBox::information(rt && rt->part() ? rt->part()->widget() : nullptr,
+                                 QStringLiteral("Neo Nexus"), msg);
+    }
+    return JS_UNDEFINED;
+}
+
+static JSValue jsWindowConfirm(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    const QString msg = argc > 0 ? jsToQString(ctx, argv[0]) : QString();
+    if (QApplication::platformName() == QLatin1String("offscreen")) {
+        return JS_TRUE;
+    }
+    auto *rt = rtFromCtx(ctx);
+    auto res = QMessageBox::question(rt && rt->part() ? rt->part()->widget() : nullptr,
+                                     QStringLiteral("Neo Nexus"), msg);
+    return JS_NewBool(ctx, res == QMessageBox::Yes);
+}
+
+static JSValue jsWindowPrompt(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    const QString msg = argc > 0 ? jsToQString(ctx, argv[0]) : QString();
+    const QString def = argc > 1 ? jsToQString(ctx, argv[1]) : QString();
+    if (QApplication::platformName() == QLatin1String("offscreen")) {
+        return qStringToJS(ctx, def);
+    }
+    auto *rt = rtFromCtx(ctx);
+    bool ok = false;
+    QString val = QInputDialog::getText(rt && rt->part() ? rt->part()->widget() : nullptr,
+                                        QStringLiteral("Neo Nexus"), msg, QLineEdit::Normal, def, &ok);
+    return ok ? qStringToJS(ctx, val) : JS_NULL;
+}
+
+static JSValue jsLocationGetHref(JSContext *ctx, JSValueConst, int, JSValueConst *) {
+    auto *rt = rtFromCtx(ctx);
+    return qStringToJS(ctx, (rt && rt->part()) ? rt->part()->url().toString() : QStringLiteral("about:blank"));
+}
+
+static JSValue jsLocationNavigate(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    auto *rt = rtFromCtx(ctx);
+    if (rt && rt->part() && argc >= 1) {
+        QUrl base = rt->part()->url();
+        QUrl target = base.resolved(QUrl(jsToQString(ctx, argv[0])));
+        if (target.isValid()) {
+            KParts::OpenUrlArguments args;
+            KParts::BrowserArguments bargs;
+            Q_EMIT rt->part()->browserExtension()->openUrlRequest(target, args, bargs);
+        }
+    }
+    return JS_UNDEFINED;
+}
+
+static JSValue jsWindowScrollTo(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    auto *rt = rtFromCtx(ctx);
+    if (rt && rt->part() && rt->part()->view() && argc >= 2) {
+        int32_t x = 0, y = 0;
+        JS_ToInt32(ctx, &x, argv[0]);
+        JS_ToInt32(ctx, &y, argv[1]);
+        rt->part()->view()->setContentsPos(x, y);
+    }
+    return JS_UNDEFINED;
+}
+
+static JSValue jsWindowMetrics(JSContext *ctx, JSValueConst, int magic) {
+    auto *rt = rtFromCtx(ctx);
+    auto *view = (rt && rt->part()) ? rt->part()->view() : nullptr;
+    switch (magic) {
+    case 0: return JS_NewInt32(ctx, view ? view->visibleWidth() : 1024);
+    case 1: return JS_NewInt32(ctx, view ? view->visibleHeight() : 768);
+    case 2: return JS_NewInt32(ctx, view ? view->contentsX() : 0);
+    case 3: return JS_NewInt32(ctx, view ? view->contentsY() : 0);
+    default: return JS_NewInt32(ctx, 0);
+    }
+}
+
+// ---- DOM Node & Element Native Methods ----
+
+static DOM::NodeImpl *thisNode(JSContext *ctx, JSValueConst thisVal) {
+    auto *rt = rtFromCtx(ctx);
+    return rt ? rt->unwrapNode(thisVal) : nullptr;
+}
+
+static DOM::ElementImpl *thisElement(JSContext *ctx, JSValueConst thisVal) {
+    DOM::NodeImpl *n = thisNode(ctx, thisVal);
+    return (n && n->isElementNode()) ? static_cast<DOM::ElementImpl *>(n) : nullptr;
+}
+
+static JSValue nodeListToJSArray(JSContext *ctx, DOM::NodeListImpl *list) {
+    JSValue arr = JS_NewArray(ctx);
+    auto *rt = rtFromCtx(ctx);
+    if (!list || !rt) return arr;
+    const unsigned long len = list->length();
+    for (unsigned long i = 0; i < len; ++i) {
+        JS_SetPropertyUint32(ctx, arr, static_cast<uint32_t>(i), rt->wrapNode(list->item(i)));
+    }
+    return arr;
+}
+
+static JSValue jsNodeGetProp(JSContext *ctx, JSValueConst thisVal, int magic) {
+    auto *rt = rtFromCtx(ctx);
+    DOM::NodeImpl *n = thisNode(ctx, thisVal);
+    if (!n || !rt) return JS_UNDEFINED;
+
+    switch (magic) {
+    case 0: return JS_NewInt32(ctx, n->nodeType());
+    case 1: return qStringToJS(ctx, n->nodeName().string());
+    case 2: return n->isElementNode() ? qStringToJS(ctx, n->nodeName().string().toUpper()) : JS_UNDEFINED;
+    case 3: return qStringToJS(ctx, n->textContent().string());
+    case 4: {
+        if (n->isHTMLElement()) {
+            return qStringToJS(ctx, static_cast<DOM::HTMLElementImpl *>(n)->innerHTML().string());
+        }
+        return qStringToJS(ctx, QString());
+    }
+    case 5: {
+        if (n->isHTMLElement()) {
+            return qStringToJS(ctx, static_cast<DOM::HTMLElementImpl *>(n)->innerText().string());
+        }
+        return qStringToJS(ctx, n->textContent().string());
+    }
+    case 6: return rt->wrapNode(n->parentNode());
+    case 7: {
+        DOM::NodeImpl *p = n->parentNode();
+        return (p && p->isElementNode()) ? rt->wrapNode(p) : JS_NULL;
+    }
+    case 8: return rt->wrapNode(n->firstChild());
+    case 9: return rt->wrapNode(n->lastChild());
+    case 10: return rt->wrapNode(n->nextSibling());
+    case 11: return rt->wrapNode(n->previousSibling());
+    case 12: { // childNodes
+        JSValue arr = JS_NewArray(ctx);
+        uint32_t i = 0;
+        for (DOM::NodeImpl *c = n->firstChild(); c; c = c->nextSibling()) {
+            JS_SetPropertyUint32(ctx, arr, i++, rt->wrapNode(c));
+        }
+        return arr;
+    }
+    case 13: { // children (element children only)
+        JSValue arr = JS_NewArray(ctx);
+        uint32_t i = 0;
+        for (DOM::NodeImpl *c = n->firstChild(); c; c = c->nextSibling()) {
+            if (c->isElementNode()) {
+                JS_SetPropertyUint32(ctx, arr, i++, rt->wrapNode(c));
+            }
+        }
+        return arr;
+    }
+    case 14: { // id
+        if (auto *el = thisElement(ctx, thisVal)) {
+            return qStringToJS(ctx, el->getAttribute(DOM::DOMString("id")).string());
+        }
+        return qStringToJS(ctx, QString());
+    }
+    case 15: { // className
+        if (auto *el = thisElement(ctx, thisVal)) {
+            return qStringToJS(ctx, el->getAttribute(DOM::DOMString("class")).string());
+        }
+        return qStringToJS(ctx, QString());
+    }
+    case 16: { // value
+        if (n->id() == ID_INPUT) {
+            return qStringToJS(ctx, static_cast<DOM::HTMLInputElementImpl *>(n)->value().string());
+        } else if (n->id() == ID_TEXTAREA) {
+            return qStringToJS(ctx, static_cast<DOM::HTMLTextAreaElementImpl *>(n)->value().string());
+        } else if (n->id() == ID_SELECT) {
+            return qStringToJS(ctx, static_cast<DOM::HTMLSelectElementImpl *>(n)->value().string());
+        } else if (auto *el = thisElement(ctx, thisVal)) {
+            return qStringToJS(ctx, el->getAttribute(DOM::DOMString("value")).string());
+        }
+        return qStringToJS(ctx, QString());
+    }
+    case 17: { // checked
+        if (n->id() == ID_INPUT) {
+            return JS_NewBool(ctx, static_cast<DOM::HTMLInputElementImpl *>(n)->checked());
+        }
+        return JS_FALSE;
+    }
+    case 18: { // disabled
+        if (auto *el = thisElement(ctx, thisVal)) {
+            return JS_NewBool(ctx, el->hasAttribute(DOM::DOMString("disabled")));
+        }
+        return JS_FALSE;
+    }
+    case 19: { // href
+        if (auto *el = thisElement(ctx, thisVal)) {
+            QString raw = el->getAttribute(DOM::DOMString("href")).string();
+            if (rt->part() && !raw.isEmpty()) {
+                return qStringToJS(ctx, rt->part()->url().resolved(QUrl(raw)).toString());
+            }
+            return qStringToJS(ctx, raw);
+        }
+        return qStringToJS(ctx, QString());
+    }
+    case 20: { // src
+        if (auto *el = thisElement(ctx, thisVal)) {
+            QString raw = el->getAttribute(DOM::DOMString("src")).string();
+            if (rt->part() && !raw.isEmpty()) {
+                return qStringToJS(ctx, rt->part()->url().resolved(QUrl(raw)).toString());
+            }
+            return qStringToJS(ctx, raw);
+        }
+        return qStringToJS(ctx, QString());
+    }
+    case 21: return qStringToJS(ctx, n->nodeValue().string());
+    case 22: { // offsetWidth
+        QRect r = n->getRect();
+        return JS_NewInt32(ctx, r.width());
+    }
+    case 23: { // offsetHeight
+        QRect r = n->getRect();
+        return JS_NewInt32(ctx, r.height());
+    }
+    case 24: { // firstElementChild
+        for (DOM::NodeImpl *c = n->firstChild(); c; c = c->nextSibling()) {
+            if (c->isElementNode()) return rt->wrapNode(c);
+        }
+        return JS_NULL;
+    }
+    case 25: { // nextElementSibling
+        for (DOM::NodeImpl *s = n->nextSibling(); s; s = s->nextSibling()) {
+            if (s->isElementNode()) return rt->wrapNode(s);
+        }
+        return JS_NULL;
+    }
+    case 26: { // previousElementSibling
+        for (DOM::NodeImpl *s = n->previousSibling(); s; s = s->previousSibling()) {
+            if (s->isElementNode()) return rt->wrapNode(s);
+        }
+        return JS_NULL;
+    }
+    case 27: { // lastElementChild
+        for (DOM::NodeImpl *c = n->lastChild(); c; c = c->previousSibling()) {
+            if (c->isElementNode()) return rt->wrapNode(c);
+        }
+        return JS_NULL;
+    }
+    case 28: { // type
+        if (auto *el = thisElement(ctx, thisVal)) {
+            return qStringToJS(ctx, el->getAttribute(DOM::DOMString("type")).string());
+        }
+        return qStringToJS(ctx, QString());
+    }
+    case 29: { // name
+        if (auto *el = thisElement(ctx, thisVal)) {
+            return qStringToJS(ctx, el->getAttribute(DOM::DOMString("name")).string());
+        }
+        return qStringToJS(ctx, QString());
+    }
+    default:
+        return JS_UNDEFINED;
+    }
+}
+
+static JSValue jsNodeSetProp(JSContext *ctx, JSValueConst thisVal, JSValueConst val, int magic) {
+    DOM::NodeImpl *n = thisNode(ctx, thisVal);
+    if (!n) return JS_UNDEFINED;
+    int ec = 0;
+
+    switch (magic) {
+    case 3: // textContent
+        n->setTextContent(DOM::DOMString(jsToQString(ctx, val)), ec);
+        break;
+    case 4: // innerHTML
+        if (n->isHTMLElement()) {
+            static_cast<DOM::HTMLElementImpl *>(n)->setInnerHTML(DOM::DOMString(jsToQString(ctx, val)), ec);
+        }
+        break;
+    case 5: // innerText
+        if (n->isHTMLElement()) {
+            static_cast<DOM::HTMLElementImpl *>(n)->setInnerText(DOM::DOMString(jsToQString(ctx, val)), ec);
+        } else {
+            n->setTextContent(DOM::DOMString(jsToQString(ctx, val)), ec);
+        }
+        break;
+    case 14: // id
+        if (auto *el = thisElement(ctx, thisVal)) {
+            el->setAttribute(DOM::DOMString("id"), DOM::DOMString(jsToQString(ctx, val)), ec);
+        }
+        break;
+    case 15: // className
+        if (auto *el = thisElement(ctx, thisVal)) {
+            el->setAttribute(DOM::DOMString("class"), DOM::DOMString(jsToQString(ctx, val)), ec);
+        }
+        break;
+    case 16: // value
+        if (n->id() == ID_INPUT) {
+            static_cast<DOM::HTMLInputElementImpl *>(n)->setValue(DOM::DOMString(jsToQString(ctx, val)));
+        } else if (n->id() == ID_TEXTAREA) {
+            static_cast<DOM::HTMLTextAreaElementImpl *>(n)->setValue(DOM::DOMString(jsToQString(ctx, val)));
+        } else if (n->id() == ID_SELECT) {
+            DOM::DOMString s(jsToQString(ctx, val));
+            static_cast<DOM::HTMLSelectElementImpl *>(n)->setValue(s.implementation());
+        } else if (auto *el = thisElement(ctx, thisVal)) {
+            el->setAttribute(DOM::DOMString("value"), DOM::DOMString(jsToQString(ctx, val)), ec);
+        }
+        break;
+    case 17: // checked
+        if (n->id() == ID_INPUT) {
+            static_cast<DOM::HTMLInputElementImpl *>(n)->setChecked(JS_ToBool(ctx, val) != 0);
+        }
+        break;
+    case 18: // disabled
+        if (auto *el = thisElement(ctx, thisVal)) {
+            if (JS_ToBool(ctx, val)) {
+                el->setAttribute(DOM::DOMString("disabled"), DOM::DOMString("disabled"), ec);
+            } else {
+                el->removeAttribute(DOM::DOMString("disabled"), ec);
+            }
+        }
+        break;
+    case 19: // href
+        if (auto *el = thisElement(ctx, thisVal)) {
+            el->setAttribute(DOM::DOMString("href"), DOM::DOMString(jsToQString(ctx, val)), ec);
+        }
+        break;
+    case 20: // src
+        if (auto *el = thisElement(ctx, thisVal)) {
+            el->setAttribute(DOM::DOMString("src"), DOM::DOMString(jsToQString(ctx, val)), ec);
+        }
+        break;
+    case 21: // nodeValue
+        n->setNodeValue(DOM::DOMString(jsToQString(ctx, val)), ec);
+        break;
+    case 28: // type
+        if (auto *el = thisElement(ctx, thisVal)) {
+            el->setAttribute(DOM::DOMString("type"), DOM::DOMString(jsToQString(ctx, val)), ec);
+        }
+        break;
+    case 29: // name
+        if (auto *el = thisElement(ctx, thisVal)) {
+            el->setAttribute(DOM::DOMString("name"), DOM::DOMString(jsToQString(ctx, val)), ec);
+        }
+        break;
+    default:
+        break;
+    }
+
+    if (auto *doc = docImplFromCtx(ctx)) {
+        doc->updateRendering();
+    }
+    return JS_UNDEFINED;
+}
+
+static JSValue jsNodeGetAttribute(JSContext *ctx, JSValueConst thisVal, int argc, JSValueConst *argv) {
+    auto *el = thisElement(ctx, thisVal);
+    if (!el || argc < 1) return JS_NULL;
+    DOM::DOMString name(jsToQString(ctx, argv[0]));
+    if (!el->hasAttribute(name)) return JS_NULL;
+    return qStringToJS(ctx, el->getAttribute(name).string());
+}
+
+static JSValue jsNodeSetAttribute(JSContext *ctx, JSValueConst thisVal, int argc, JSValueConst *argv) {
+    auto *el = thisElement(ctx, thisVal);
+    if (!el || argc < 2) return JS_UNDEFINED;
+    int ec = 0;
+    el->setAttribute(DOM::DOMString(jsToQString(ctx, argv[0])),
+                     DOM::DOMString(jsToQString(ctx, argv[1])), ec);
+    if (auto *doc = docImplFromCtx(ctx)) doc->updateRendering();
+    return JS_UNDEFINED;
+}
+
+static JSValue jsNodeRemoveAttribute(JSContext *ctx, JSValueConst thisVal, int argc, JSValueConst *argv) {
+    auto *el = thisElement(ctx, thisVal);
+    if (!el || argc < 1) return JS_UNDEFINED;
+    int ec = 0;
+    el->removeAttribute(DOM::DOMString(jsToQString(ctx, argv[0])), ec);
+    if (auto *doc = docImplFromCtx(ctx)) doc->updateRendering();
+    return JS_UNDEFINED;
+}
+
+static JSValue jsNodeHasAttribute(JSContext *ctx, JSValueConst thisVal, int argc, JSValueConst *argv) {
+    auto *el = thisElement(ctx, thisVal);
+    if (!el || argc < 1) return JS_FALSE;
+    return JS_NewBool(ctx, el->hasAttribute(DOM::DOMString(jsToQString(ctx, argv[0]))));
+}
+
+static JSValue jsNodeAppendChild(JSContext *ctx, JSValueConst thisVal, int argc, JSValueConst *argv) {
+    auto *rt = rtFromCtx(ctx);
+    DOM::NodeImpl *parent = thisNode(ctx, thisVal);
+    DOM::NodeImpl *child = (rt && argc >= 1) ? rt->unwrapNode(argv[0]) : nullptr;
+    if (!parent || !child) return JS_NULL;
+    int ec = 0;
+    parent->appendChild(child, ec);
+    if (auto *doc = docImplFromCtx(ctx)) doc->updateRendering();
+    return JS_DupValue(ctx, argv[0]);
+}
+
+static JSValue jsNodeInsertBefore(JSContext *ctx, JSValueConst thisVal, int argc, JSValueConst *argv) {
+    auto *rt = rtFromCtx(ctx);
+    DOM::NodeImpl *parent = thisNode(ctx, thisVal);
+    DOM::NodeImpl *child = (rt && argc >= 1) ? rt->unwrapNode(argv[0]) : nullptr;
+    DOM::NodeImpl *ref = (rt && argc >= 2) ? rt->unwrapNode(argv[1]) : nullptr;
+    if (!parent || !child) return JS_NULL;
+    int ec = 0;
+    parent->insertBefore(child, ref, ec);
+    if (auto *doc = docImplFromCtx(ctx)) doc->updateRendering();
+    return JS_DupValue(ctx, argv[0]);
+}
+
+static JSValue jsNodeRemoveChild(JSContext *ctx, JSValueConst thisVal, int argc, JSValueConst *argv) {
+    auto *rt = rtFromCtx(ctx);
+    DOM::NodeImpl *parent = thisNode(ctx, thisVal);
+    DOM::NodeImpl *child = (rt && argc >= 1) ? rt->unwrapNode(argv[0]) : nullptr;
+    if (!parent || !child) return JS_NULL;
+    int ec = 0;
+    parent->removeChild(child, ec);
+    if (auto *doc = docImplFromCtx(ctx)) doc->updateRendering();
+    return JS_DupValue(ctx, argv[0]);
+}
+
+static JSValue jsNodeRemove(JSContext *ctx, JSValueConst thisVal, int, JSValueConst *) {
+    DOM::NodeImpl *n = thisNode(ctx, thisVal);
+    if (n && n->parentNode()) {
+        int ec = 0;
+        n->parentNode()->removeChild(n, ec);
+        if (auto *doc = docImplFromCtx(ctx)) doc->updateRendering();
+    }
+    return JS_UNDEFINED;
+}
+
+static JSValue jsNodeCloneNode(JSContext *ctx, JSValueConst thisVal, int argc, JSValueConst *argv) {
+    auto *rt = rtFromCtx(ctx);
+    DOM::NodeImpl *n = thisNode(ctx, thisVal);
+    if (!n || !rt) return JS_NULL;
+    bool deep = (argc >= 1) ? (JS_ToBool(ctx, argv[0]) != 0) : false;
+    WTF::PassRefPtr<DOM::NodeImpl> cloned = n->cloneNode(deep);
+    return rt->wrapNode(cloned.get());
+}
+
+static JSValue jsNodeContains(JSContext *ctx, JSValueConst thisVal, int argc, JSValueConst *argv) {
+    auto *rt = rtFromCtx(ctx);
+    DOM::NodeImpl *n = thisNode(ctx, thisVal);
+    DOM::NodeImpl *other = (rt && argc >= 1) ? rt->unwrapNode(argv[0]) : nullptr;
+    if (!n || !other) return JS_FALSE;
+    for (DOM::NodeImpl *cur = other; cur; cur = cur->parentNode()) {
+        if (cur == n) return JS_TRUE;
+    }
+    return JS_FALSE;
+}
+
+static JSValue jsNodeQuerySelector(JSContext *ctx, JSValueConst thisVal, int argc, JSValueConst *argv) {
+    auto *rt = rtFromCtx(ctx);
+    DOM::NodeImpl *n = thisNode(ctx, thisVal);
+    if (!n || !rt || argc < 1) return JS_NULL;
+    int ec = 0;
+    WTF::PassRefPtr<DOM::ElementImpl> found = n->querySelector(DOM::DOMString(jsToQString(ctx, argv[0])), ec);
+    return rt->wrapNode(found.get());
+}
+
+static JSValue jsNodeQuerySelectorAll(JSContext *ctx, JSValueConst thisVal, int argc, JSValueConst *argv) {
+    DOM::NodeImpl *n = thisNode(ctx, thisVal);
+    if (!n || argc < 1) return JS_NewArray(ctx);
+    int ec = 0;
+    WTF::PassRefPtr<DOM::NodeListImpl> list = n->querySelectorAll(DOM::DOMString(jsToQString(ctx, argv[0])), ec);
+    return nodeListToJSArray(ctx, list.get());
+}
+
+static JSValue jsNodeGetElementsByTagName(JSContext *ctx, JSValueConst thisVal, int argc, JSValueConst *argv) {
+    DOM::NodeImpl *n = thisNode(ctx, thisVal);
+    if (!n || argc < 1) return JS_NewArray(ctx);
+    WTF::PassRefPtr<DOM::NodeListImpl> list = n->getElementsByTagName(DOM::DOMString(jsToQString(ctx, argv[0])));
+    return nodeListToJSArray(ctx, list.get());
+}
+
+static JSValue jsNodeGetElementsByClassName(JSContext *ctx, JSValueConst thisVal, int argc, JSValueConst *argv) {
+    DOM::NodeImpl *n = thisNode(ctx, thisVal);
+    if (!n || argc < 1) return JS_NewArray(ctx);
+    WTF::PassRefPtr<DOM::NodeListImpl> list = n->getElementsByClassName(DOM::DOMString(jsToQString(ctx, argv[0])));
+    return nodeListToJSArray(ctx, list.get());
+}
+
+static JSValue jsNodeFocus(JSContext *ctx, JSValueConst thisVal, int, JSValueConst *) {
+    DOM::NodeImpl *n = thisNode(ctx, thisVal);
+    if (auto *doc = docImplFromCtx(ctx)) {
+        if (n) doc->setFocusNode(n);
+    }
+    return JS_UNDEFINED;
+}
+
+static JSValue jsNodeBlur(JSContext *ctx, JSValueConst thisVal, int, JSValueConst *) {
+    DOM::NodeImpl *n = thisNode(ctx, thisVal);
+    if (auto *doc = docImplFromCtx(ctx)) {
+        if (doc->focusNode() == n) doc->setFocusNode(nullptr);
+    }
+    return JS_UNDEFINED;
+}
+
+static JSValue jsNodeClick(JSContext *ctx, JSValueConst thisVal, int, JSValueConst *) {
+    DOM::NodeImpl *n = thisNode(ctx, thisVal);
+    if (n && n->id() == ID_INPUT) {
+        static_cast<DOM::HTMLInputElementImpl *>(n)->click();
+    } else if (n) {
+        int ec = 0;
+        DOM::MouseEventImpl *ev = new DOM::MouseEventImpl(
+            DOM::EventImpl::CLICK_EVENT, true, true, nullptr, 1,
+            0, 0, 0, 0, 0, 0, false, false, false, false, 0, nullptr);
+        ev->ref();
+        n->dispatchEvent(ev, ec, true);
+        ev->deref();
+    }
+    return JS_UNDEFINED;
+}
+
+static JSValue jsNodeSubmit(JSContext *ctx, JSValueConst thisVal, int, JSValueConst *) {
+    DOM::NodeImpl *n = thisNode(ctx, thisVal);
+    if (n && n->id() == ID_FORM) {
+        static_cast<DOM::HTMLFormElementImpl *>(n)->submit();
+    }
+    return JS_UNDEFINED;
+}
+
+static JSValue jsNodeGetBoundingClientRect(JSContext *ctx, JSValueConst thisVal, int, JSValueConst *) {
+    DOM::NodeImpl *n = thisNode(ctx, thisVal);
+    QRect r = n ? n->getRect() : QRect();
+    JSValue obj = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, obj, "x", JS_NewInt32(ctx, r.x()));
+    JS_SetPropertyStr(ctx, obj, "y", JS_NewInt32(ctx, r.y()));
+    JS_SetPropertyStr(ctx, obj, "left", JS_NewInt32(ctx, r.left()));
+    JS_SetPropertyStr(ctx, obj, "top", JS_NewInt32(ctx, r.top()));
+    JS_SetPropertyStr(ctx, obj, "right", JS_NewInt32(ctx, r.x() + r.width()));
+    JS_SetPropertyStr(ctx, obj, "bottom", JS_NewInt32(ctx, r.y() + r.height()));
+    JS_SetPropertyStr(ctx, obj, "width", JS_NewInt32(ctx, r.width()));
+    JS_SetPropertyStr(ctx, obj, "height", JS_NewInt32(ctx, r.height()));
+    return obj;
+}
+
+static JSValue jsNodeAddEventListener(JSContext *ctx, JSValueConst thisVal, int argc, JSValueConst *argv) {
+    auto *rt = rtFromCtx(ctx);
+    DOM::NodeImpl *n = thisNode(ctx, thisVal);
+    if (!n) n = docImplFromCtx(ctx);
+    if (!rt || !n || argc < 2 || !JS_IsFunction(ctx, argv[1])) return JS_UNDEFINED;
+    const QString type = jsToQString(ctx, argv[0]);
+    bool capture = (argc >= 3) ? (JS_ToBool(ctx, argv[2]) != 0) : false;
+    rt->registerEventListener(n, type, argv[1], capture);
+    return JS_UNDEFINED;
+}
+
+static JSValue jsNodeRemoveEventListener(JSContext *ctx, JSValueConst thisVal, int argc, JSValueConst *argv) {
+    auto *rt = rtFromCtx(ctx);
+    DOM::NodeImpl *n = thisNode(ctx, thisVal);
+    if (!n) n = docImplFromCtx(ctx);
+    if (!rt || !n || argc < 2) return JS_UNDEFINED;
+    const QString type = jsToQString(ctx, argv[0]);
+    bool capture = (argc >= 3) ? (JS_ToBool(ctx, argv[2]) != 0) : false;
+    rt->unregisterEventListener(n, type, argv[1], capture);
+    return JS_UNDEFINED;
+}
+
+static JSValue jsNativeSetStyle(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    auto *rt = rtFromCtx(ctx);
+    if (!rt || argc < 3) return JS_UNDEFINED;
+    DOM::NodeImpl *n = rt->unwrapNode(argv[0]);
+    if (!n || !n->isElementNode()) return JS_UNDEFINED;
+    auto *el = static_cast<DOM::ElementImpl *>(n);
+    auto *decl = el->getInlineStyleDecls();
+    if (decl) {
+        const QString prop = jsToQString(ctx, argv[1]);
+        const QString val = jsToQString(ctx, argv[2]);
+        if (prop == QLatin1String("cssText")) {
+            decl->setCssText(DOM::DOMString(val));
+        } else {
+            decl->setProperty(DOM::DOMString(prop), DOM::DOMString(val), DOM::DOMString(""));
+        }
+        el->setChanged();
+        if (auto *doc = docImplFromCtx(ctx)) doc->updateRendering();
+    }
+    return JS_UNDEFINED;
+}
+
+static JSValue jsNativeGetStyle(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    auto *rt = rtFromCtx(ctx);
+    if (!rt || argc < 2) return qStringToJS(ctx, QString());
+    DOM::NodeImpl *n = rt->unwrapNode(argv[0]);
+    if (!n || !n->isElementNode()) return qStringToJS(ctx, QString());
+    auto *el = static_cast<DOM::ElementImpl *>(n);
+    auto *decl = el->inlineStyleDecls();
+    if (!decl) return qStringToJS(ctx, QString());
+    const QString prop = jsToQString(ctx, argv[1]);
+    if (prop == QLatin1String("cssText")) {
+        return qStringToJS(ctx, decl->cssText().string());
+    }
+    return qStringToJS(ctx, decl->getPropertyValue(DOM::DOMString(prop)).string());
+}
+
+// ---- Document Native Methods ----
+
+static JSValue jsDocGetElementById(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    auto *rt = rtFromCtx(ctx);
+    auto *doc = docImplFromCtx(ctx);
+    if (!rt || !doc || argc < 1) return JS_NULL;
+    return rt->wrapNode(doc->getElementById(DOM::DOMString(jsToQString(ctx, argv[0]))));
+}
+
+static JSValue jsDocQuerySelector(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    auto *rt = rtFromCtx(ctx);
+    auto *doc = docImplFromCtx(ctx);
+    if (!rt || !doc || argc < 1) return JS_NULL;
+    int ec = 0;
+    WTF::PassRefPtr<DOM::ElementImpl> el = doc->querySelector(DOM::DOMString(jsToQString(ctx, argv[0])), ec);
+    return rt->wrapNode(el.get());
+}
+
+static JSValue jsDocQuerySelectorAll(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    auto *doc = docImplFromCtx(ctx);
+    if (!doc || argc < 1) return JS_NewArray(ctx);
+    int ec = 0;
+    WTF::PassRefPtr<DOM::NodeListImpl> list = doc->querySelectorAll(DOM::DOMString(jsToQString(ctx, argv[0])), ec);
+    return nodeListToJSArray(ctx, list.get());
+}
+
+static JSValue jsDocGetElementsByTagName(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    auto *doc = docImplFromCtx(ctx);
+    if (!doc || argc < 1) return JS_NewArray(ctx);
+    WTF::PassRefPtr<DOM::NodeListImpl> list = doc->getElementsByTagName(DOM::DOMString(jsToQString(ctx, argv[0])));
+    return nodeListToJSArray(ctx, list.get());
+}
+
+static JSValue jsDocGetElementsByClassName(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    auto *doc = docImplFromCtx(ctx);
+    if (!doc || argc < 1) return JS_NewArray(ctx);
+    WTF::PassRefPtr<DOM::NodeListImpl> list = doc->getElementsByClassName(DOM::DOMString(jsToQString(ctx, argv[0])));
+    return nodeListToJSArray(ctx, list.get());
+}
+
+static JSValue jsDocCreateElement(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    auto *rt = rtFromCtx(ctx);
+    auto *doc = docImplFromCtx(ctx);
+    if (!rt || !doc || argc < 1) return JS_NULL;
+    int ec = 0;
+    DOM::ElementImpl *el = doc->createElement(DOM::DOMString(jsToQString(ctx, argv[0])), &ec);
+    return rt->wrapNode(el);
+}
+
+static JSValue jsDocCreateElementNS(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    auto *rt = rtFromCtx(ctx);
+    auto *doc = docImplFromCtx(ctx);
+    if (!rt || !doc || argc < 2) return JS_NULL;
+    int ec = 0;
+    DOM::ElementImpl *el = doc->createElementNS(DOM::DOMString(jsToQString(ctx, argv[0])),
+                                                DOM::DOMString(jsToQString(ctx, argv[1])), &ec);
+    return rt->wrapNode(el);
+}
+
+static JSValue jsDocCreateTextNode(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    auto *rt = rtFromCtx(ctx);
+    auto *doc = docImplFromCtx(ctx);
+    if (!rt || !doc) return JS_NULL;
+    QString text = argc >= 1 ? jsToQString(ctx, argv[0]) : QString();
+    return rt->wrapNode(doc->createTextNode(DOM::DOMString(text)));
+}
+
+static JSValue jsDocCreateFragment(JSContext *ctx, JSValueConst, int, JSValueConst *) {
+    auto *rt = rtFromCtx(ctx);
+    auto *doc = docImplFromCtx(ctx);
+    if (!rt || !doc) return JS_NULL;
+    return rt->wrapNode(doc->createDocumentFragment());
+}
+
+static JSValue jsDocWrite(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    auto *doc = docImplFromCtx(ctx);
+    if (!doc) return JS_UNDEFINED;
+    QString out;
+    for (int i = 0; i < argc; ++i) out += jsToQString(ctx, argv[i]);
+    doc->write(out);
+    return JS_UNDEFINED;
+}
+
+static JSValue jsDocGetProp(JSContext *ctx, JSValueConst, int magic) {
+    auto *rt = rtFromCtx(ctx);
+    auto *doc = docImplFromCtx(ctx);
+    if (!rt || !doc) return JS_NULL;
+    switch (magic) {
+    case 0: return rt->wrapNode(doc->body());
+    case 1: {
+        WTF::PassRefPtr<DOM::NodeListImpl> heads = doc->getElementsByTagName(DOM::DOMString("head"));
+        return (heads && heads->length() > 0) ? rt->wrapNode(heads->item(0)) : JS_NULL;
+    }
+    case 2: return rt->wrapNode(doc->documentElement());
+    case 3: return qStringToJS(ctx, doc->title().string());
+    case 4: return qStringToJS(ctx, rt->part() ? rt->part()->url().toString() : QString());
+    case 5: return qStringToJS(ctx, doc->parsing() ? QStringLiteral("interactive") : QStringLiteral("complete"));
+    case 6: return rt->wrapNode(doc->focusNode());
+    case 7: { // cookie
+        if (auto *hdoc = htmlDocFromCtx(ctx)) {
+            return qStringToJS(ctx, hdoc->cookie().string());
+        }
+        return qStringToJS(ctx, QString());
+    }
+    case 8: return qStringToJS(ctx, rt->part() ? rt->part()->url().host() : QString());
+    default: return JS_UNDEFINED;
+    }
+}
+
+static JSValue jsDocSetProp(JSContext *ctx, JSValueConst, JSValueConst val, int magic) {
+    auto *doc = docImplFromCtx(ctx);
+    if (!doc) return JS_UNDEFINED;
+    switch (magic) {
+    case 3: // title
+        doc->setTitle(DOM::DOMString(jsToQString(ctx, val)));
+        break;
+    case 7: // cookie
+        if (auto *hdoc = htmlDocFromCtx(ctx)) {
+            hdoc->setCookie(DOM::DOMString(jsToQString(ctx, val)));
+        }
+        break;
+    default:
+        break;
+    }
+    return JS_UNDEFINED;
+}
+
+static const JSCFunctionListEntry g_nodeProtoFuncs[] = {
+    JS_CGETSET_MAGIC_DEF("nodeType", jsNodeGetProp, nullptr, 0),
+    JS_CGETSET_MAGIC_DEF("nodeName", jsNodeGetProp, nullptr, 1),
+    JS_CGETSET_MAGIC_DEF("tagName", jsNodeGetProp, nullptr, 2),
+    JS_CGETSET_MAGIC_DEF("textContent", jsNodeGetProp, jsNodeSetProp, 3),
+    JS_CGETSET_MAGIC_DEF("innerHTML", jsNodeGetProp, jsNodeSetProp, 4),
+    JS_CGETSET_MAGIC_DEF("innerText", jsNodeGetProp, jsNodeSetProp, 5),
+    JS_CGETSET_MAGIC_DEF("parentNode", jsNodeGetProp, nullptr, 6),
+    JS_CGETSET_MAGIC_DEF("parentElement", jsNodeGetProp, nullptr, 7),
+    JS_CGETSET_MAGIC_DEF("firstChild", jsNodeGetProp, nullptr, 8),
+    JS_CGETSET_MAGIC_DEF("lastChild", jsNodeGetProp, nullptr, 9),
+    JS_CGETSET_MAGIC_DEF("nextSibling", jsNodeGetProp, nullptr, 10),
+    JS_CGETSET_MAGIC_DEF("previousSibling", jsNodeGetProp, nullptr, 11),
+    JS_CGETSET_MAGIC_DEF("childNodes", jsNodeGetProp, nullptr, 12),
+    JS_CGETSET_MAGIC_DEF("children", jsNodeGetProp, nullptr, 13),
+    JS_CGETSET_MAGIC_DEF("id", jsNodeGetProp, jsNodeSetProp, 14),
+    JS_CGETSET_MAGIC_DEF("className", jsNodeGetProp, jsNodeSetProp, 15),
+    JS_CGETSET_MAGIC_DEF("value", jsNodeGetProp, jsNodeSetProp, 16),
+    JS_CGETSET_MAGIC_DEF("checked", jsNodeGetProp, jsNodeSetProp, 17),
+    JS_CGETSET_MAGIC_DEF("disabled", jsNodeGetProp, jsNodeSetProp, 18),
+    JS_CGETSET_MAGIC_DEF("href", jsNodeGetProp, jsNodeSetProp, 19),
+    JS_CGETSET_MAGIC_DEF("src", jsNodeGetProp, jsNodeSetProp, 20),
+    JS_CGETSET_MAGIC_DEF("nodeValue", jsNodeGetProp, jsNodeSetProp, 21),
+    JS_CGETSET_MAGIC_DEF("offsetWidth", jsNodeGetProp, nullptr, 22),
+    JS_CGETSET_MAGIC_DEF("offsetHeight", jsNodeGetProp, nullptr, 23),
+    JS_CGETSET_MAGIC_DEF("clientWidth", jsNodeGetProp, nullptr, 22),
+    JS_CGETSET_MAGIC_DEF("clientHeight", jsNodeGetProp, nullptr, 23),
+    JS_CGETSET_MAGIC_DEF("firstElementChild", jsNodeGetProp, nullptr, 24),
+    JS_CGETSET_MAGIC_DEF("nextElementSibling", jsNodeGetProp, nullptr, 25),
+    JS_CGETSET_MAGIC_DEF("previousElementSibling", jsNodeGetProp, nullptr, 26),
+    JS_CGETSET_MAGIC_DEF("lastElementChild", jsNodeGetProp, nullptr, 27),
+    JS_CGETSET_MAGIC_DEF("type", jsNodeGetProp, jsNodeSetProp, 28),
+    JS_CGETSET_MAGIC_DEF("name", jsNodeGetProp, jsNodeSetProp, 29),
+    JS_CFUNC_DEF("getAttribute", 1, jsNodeGetAttribute),
+    JS_CFUNC_DEF("setAttribute", 2, jsNodeSetAttribute),
+    JS_CFUNC_DEF("removeAttribute", 1, jsNodeRemoveAttribute),
+    JS_CFUNC_DEF("hasAttribute", 1, jsNodeHasAttribute),
+    JS_CFUNC_DEF("appendChild", 1, jsNodeAppendChild),
+    JS_CFUNC_DEF("insertBefore", 2, jsNodeInsertBefore),
+    JS_CFUNC_DEF("removeChild", 1, jsNodeRemoveChild),
+    JS_CFUNC_DEF("remove", 0, jsNodeRemove),
+    JS_CFUNC_DEF("cloneNode", 1, jsNodeCloneNode),
+    JS_CFUNC_DEF("contains", 1, jsNodeContains),
+    JS_CFUNC_DEF("querySelector", 1, jsNodeQuerySelector),
+    JS_CFUNC_DEF("querySelectorAll", 1, jsNodeQuerySelectorAll),
+    JS_CFUNC_DEF("getElementsByTagName", 1, jsNodeGetElementsByTagName),
+    JS_CFUNC_DEF("getElementsByClassName", 1, jsNodeGetElementsByClassName),
+    JS_CFUNC_DEF("focus", 0, jsNodeFocus),
+    JS_CFUNC_DEF("blur", 0, jsNodeBlur),
+    JS_CFUNC_DEF("click", 0, jsNodeClick),
+    JS_CFUNC_DEF("submit", 0, jsNodeSubmit),
+    JS_CFUNC_DEF("getBoundingClientRect", 0, jsNodeGetBoundingClientRect),
+    JS_CFUNC_DEF("addEventListener", 3, jsNodeAddEventListener),
+    JS_CFUNC_DEF("removeEventListener", 3, jsNodeRemoveEventListener),
+};
+
+static const JSCFunctionListEntry g_documentFuncs[] = {
+    JS_CGETSET_MAGIC_DEF("body", jsDocGetProp, nullptr, 0),
+    JS_CGETSET_MAGIC_DEF("head", jsDocGetProp, nullptr, 1),
+    JS_CGETSET_MAGIC_DEF("documentElement", jsDocGetProp, nullptr, 2),
+    JS_CGETSET_MAGIC_DEF("title", jsDocGetProp, jsDocSetProp, 3),
+    JS_CGETSET_MAGIC_DEF("URL", jsDocGetProp, nullptr, 4),
+    JS_CGETSET_MAGIC_DEF("documentURI", jsDocGetProp, nullptr, 4),
+    JS_CGETSET_MAGIC_DEF("readyState", jsDocGetProp, nullptr, 5),
+    JS_CGETSET_MAGIC_DEF("activeElement", jsDocGetProp, nullptr, 6),
+    JS_CGETSET_MAGIC_DEF("cookie", jsDocGetProp, jsDocSetProp, 7),
+    JS_CGETSET_MAGIC_DEF("domain", jsDocGetProp, nullptr, 8),
+    JS_CFUNC_DEF("getElementById", 1, jsDocGetElementById),
+    JS_CFUNC_DEF("querySelector", 1, jsDocQuerySelector),
+    JS_CFUNC_DEF("querySelectorAll", 1, jsDocQuerySelectorAll),
+    JS_CFUNC_DEF("getElementsByTagName", 1, jsDocGetElementsByTagName),
+    JS_CFUNC_DEF("getElementsByClassName", 1, jsDocGetElementsByClassName),
+    JS_CFUNC_DEF("createElement", 1, jsDocCreateElement),
+    JS_CFUNC_DEF("createElementNS", 2, jsDocCreateElementNS),
+    JS_CFUNC_DEF("createTextNode", 1, jsDocCreateTextNode),
+    JS_CFUNC_DEF("createDocumentFragment", 0, jsDocCreateFragment),
+    JS_CFUNC_DEF("write", 1, jsDocWrite),
+    JS_CFUNC_DEF("writeln", 1, jsDocWrite),
+    JS_CFUNC_DEF("addEventListener", 3, jsNodeAddEventListener),
+    JS_CFUNC_DEF("removeEventListener", 3, jsNodeRemoveEventListener),
+};
+
+// ---- ES2023+ Web Standard Bootstrap (runs inside QuickJS-ng) ----
+
+static const char *kWebBootstrapJS = R"JS(
+(function(global) {
+    // 1. style & dataset & classList & modern Node helpers on __NexusNodeProto
+    const proto = global.__NexusNodeProto;
+    if (proto) {
+        const camelToKebab = (s) => String(s).replace(/([A-Z])/g, '-$1').toLowerCase();
+
+        Object.defineProperty(proto, 'style', {
+            configurable: true,
+            get() {
+                const node = this;
+                return new Proxy({}, {
+                    get(_, prop) {
+                        if (prop === 'setProperty') return (p, v) => global.__nnSetStyle(node, p, v ?? '');
+                        if (prop === 'getPropertyValue') return (p) => global.__nnGetStyle(node, p);
+                        if (prop === 'removeProperty') return (p) => global.__nnSetStyle(node, p, '');
+                        if (typeof prop === 'symbol') return undefined;
+                        return global.__nnGetStyle(node, prop === 'cssText' ? 'cssText' : camelToKebab(prop));
+                    },
+                    set(_, prop, value) {
+                        if (typeof prop === 'symbol') return true;
+                        global.__nnSetStyle(node, prop === 'cssText' ? 'cssText' : camelToKebab(prop), String(value ?? ''));
+                        return true;
+                    }
+                });
+            }
+        });
+
+        Object.defineProperty(proto, 'dataset', {
+            configurable: true,
+            get() {
+                const node = this;
+                return new Proxy({}, {
+                    get(_, prop) {
+                        if (typeof prop === 'symbol') return undefined;
+                        const val = node.getAttribute('data-' + camelToKebab(prop));
+                        return val === null ? undefined : val;
+                    },
+                    set(_, prop, value) {
+                        if (typeof prop === 'symbol') return true;
+                        node.setAttribute('data-' + camelToKebab(prop), String(value));
+                        return true;
+                    },
+                    deleteProperty(_, prop) {
+                        if (typeof prop !== 'symbol') node.removeAttribute('data-' + camelToKebab(prop));
+                        return true;
+                    }
+                });
+            }
+        });
+
+        Object.defineProperty(proto, 'classList', {
+            configurable: true,
+            get() {
+                const node = this;
+                const getList = () => (node.className || '').trim().split(/\s+/).filter(Boolean);
+                const setList = (arr) => { node.className = arr.join(' '); };
+                return {
+                    get length() { return getList().length; },
+                    item(i) { return getList()[i] ?? null; },
+                    contains(c) { return getList().includes(c); },
+                    add(...cls) {
+                        const list = getList();
+                        for (const c of cls) if (c && !list.includes(c)) list.push(c);
+                        setList(list);
+                    },
+                    remove(...cls) {
+                        setList(getList().filter(c => !cls.includes(c)));
+                    },
+                    toggle(c, force) {
+                        const has = getList().includes(c);
+                        const shouldAdd = force !== undefined ? Boolean(force) : !has;
+                        if (shouldAdd && !has) this.add(c);
+                        else if (!shouldAdd && has) this.remove(c);
+                        return shouldAdd;
+                    },
+                    replace(oldC, newC) {
+                        const list = getList();
+                        const idx = list.indexOf(oldC);
+                        if (idx < 0) return false;
+                        list[idx] = newC;
+                        setList(list);
+                        return true;
+                    },
+                    toString() { return node.className || ''; }
+                };
+            }
+        });
+
+        proto.append = function(...items) {
+            for (const it of items) {
+                this.appendChild(typeof it === 'string' ? document.createTextNode(it) : it);
+            }
+        };
+        proto.prepend = function(...items) {
+            const first = this.firstChild;
+            for (const it of items) {
+                this.insertBefore(typeof it === 'string' ? document.createTextNode(it) : it, first);
+            }
+        };
+        proto.matches = function(sel) {
+            const list = document.querySelectorAll(sel);
+            return list.includes(this);
+        };
+        proto.closest = function(sel) {
+            let cur = this;
+            while (cur && cur.nodeType === 1) {
+                if (cur.matches(sel)) return cur;
+                cur = cur.parentElement;
+            }
+            return null;
+        };
+        proto.dispatchEvent = function(ev) {
+            return true;
+        };
+    }
+
+    // 2. Modern URLSearchParams & URL
+    class URLSearchParams {
+        constructor(init = '') {
+            this._entries = [];
+            if (typeof init === 'string') {
+                const s = init.startsWith('?') ? init.slice(1) : init;
+                if (s) {
+                    for (const part of s.split('&')) {
+                        const idx = part.indexOf('=');
+                        const k = decodeURIComponent((idx >= 0 ? part.slice(0, idx) : part).replace(/\+/g, ' '));
+                        const v = decodeURIComponent((idx >= 0 ? part.slice(idx + 1) : '').replace(/\+/g, ' '));
+                        this._entries.push([k, v]);
+                    }
+                }
+            } else if (init && typeof init === 'object') {
+                for (const [k, v] of Object.entries(init)) this._entries.push([String(k), String(v)]);
+            }
+        }
+        append(k, v) { this._entries.push([String(k), String(v)]); }
+        set(k, v) {
+            this.delete(k);
+            this.append(k, v);
+        }
+        get(k) { const f = this._entries.find(e => e[0] === k); return f ? f[1] : null; }
+        getAll(k) { return this._entries.filter(e => e[0] === k).map(e => e[1]); }
+        has(k) { return this._entries.some(e => e[0] === k); }
+        delete(k) { this._entries = this._entries.filter(e => e[0] !== k); }
+        entries() { return this._entries[Symbol.iterator](); }
+        keys() { return this._entries.map(e => e[0])[Symbol.iterator](); }
+        values() { return this._entries.map(e => e[1])[Symbol.iterator](); }
+        forEach(fn, thisArg) { for (const [k, v] of this._entries) fn.call(thisArg, v, k, this); }
+        [Symbol.iterator]() { return this.entries(); }
+        toString() {
+            return this._entries.map(([k, v]) => encodeURIComponent(k) + '=' + encodeURIComponent(v)).join('&');
+        }
+    }
+    global.URLSearchParams = URLSearchParams;
+
+    class URL {
+        constructor(url, base) {
+            let full = String(url);
+            if (base && !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(full)) {
+                const b = new URL(String(base));
+                if (full.startsWith('//')) full = b.protocol + full;
+                else if (full.startsWith('/')) full = b.origin + full;
+                else full = b.origin + b.pathname.replace(/[^/]*$/, '') + full;
+            }
+            const m = full.match(/^([a-zA-Z][a-zA-Z0-9+.-]*:)\/\/([^/?#]*)([^?#]*)(\?[^#]*)?(#.*)?$/);
+            if (!m) {
+                this.protocol = 'about:'; this.host = ''; this.hostname = ''; this.port = '';
+                this.pathname = full; this.search = ''; this.hash = '';
+            } else {
+                this.protocol = m[1].toLowerCase();
+                this.host = m[2] || '';
+                const hp = this.host.split(':');
+                this.hostname = hp[0] || '';
+                this.port = hp[1] || '';
+                this.pathname = m[3] || '/';
+                this.search = m[4] || '';
+                this.hash = m[5] || '';
+            }
+            this.searchParams = new URLSearchParams(this.search);
+        }
+        get origin() { return this.host ? (this.protocol + '//' + this.host) : 'null'; }
+        get href() {
+            const qs = this.searchParams.toString();
+            const s = qs ? ('?' + qs) : this.search;
+            return this.host ? `${this.protocol}//${this.host}${this.pathname}${s}${this.hash}` : this.pathname;
+        }
+        toString() { return this.href; }
+    }
+    global.URL = URL;
+
+    // 3. TextEncoder / TextDecoder
+    global.TextEncoder = class TextEncoder {
+        constructor() { this.encoding = 'utf-8'; }
+        encode(str = '') {
+            const s = unescape(encodeURIComponent(String(str)));
+            const out = new Uint8Array(s.length);
+            for (let i = 0; i < s.length; i++) out[i] = s.charCodeAt(i);
+            return out;
+        }
+    };
+    global.TextDecoder = class TextDecoder {
+        constructor(enc = 'utf-8') { this.encoding = enc; }
+        decode(buf) {
+            if (!buf) return '';
+            const bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf.buffer || buf);
+            let bin = '';
+            for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+            try { return decodeURIComponent(escape(bin)); } catch { return bin; }
+        }
+    };
+
+    // 4. Headers, Response, fetch(), XMLHttpRequest
+    class Headers {
+        constructor(init) {
+            this._map = new Map();
+            if (init && typeof init === 'object') {
+                const entries = init instanceof Headers ? init.entries() : Object.entries(init);
+                for (const [k, v] of entries) this.set(k, v);
+            }
+        }
+        set(k, v) { this._map.set(String(k).toLowerCase(), String(v)); }
+        get(k) { return this._map.get(String(k).toLowerCase()) ?? null; }
+        has(k) { return this._map.has(String(k).toLowerCase()); }
+        delete(k) { this._map.delete(String(k).toLowerCase()); }
+        entries() { return this._map.entries(); }
+        forEach(fn) { this._map.forEach((v, k) => fn(v, k, this)); }
+        [Symbol.iterator]() { return this._map.entries(); }
+    }
+    global.Headers = Headers;
+
+    class Response {
+        constructor(body, init = {}) {
+            this._body = body ?? '';
+            this.status = init.status ?? 200;
+            this.statusText = init.statusText ?? '';
+            this.ok = this.status >= 200 && this.status < 300;
+            this.url = init.url ?? '';
+            this.headers = new Headers(init.headers);
+        }
+        async text() { return String(this._body); }
+        async json() { return JSON.parse(String(this._body)); }
+        async arrayBuffer() { return new TextEncoder().encode(String(this._body)).buffer; }
+    }
+    global.Response = Response;
+
+    global.fetch = function(input, init = {}) {
+        const url = typeof input === 'string' ? input : String(input?.url ?? input);
+        const method = String(init.method || 'GET').toUpperCase();
+        const hdrs = {};
+        if (init.headers) {
+            const h = new Headers(init.headers);
+            h.forEach((v, k) => { hdrs[k] = v; });
+        }
+        const body = init.body !== undefined && init.body !== null ? String(init.body) : null;
+        return new Promise((resolve, reject) => {
+            global.__nnFetch(url, method, JSON.stringify(hdrs), body, (resObj) => {
+                resolve(new Response(resObj.body, {
+                    status: resObj.status,
+                    statusText: resObj.statusText,
+                    url: resObj.url,
+                    headers: resObj.headers
+                }));
+            }, (errMsg) => {
+                reject(new TypeError(errMsg || 'Network request failed'));
+            });
+        });
+    };
+
+    global.XMLHttpRequest = class XMLHttpRequest {
+        constructor() {
+            this.readyState = 0; this.status = 0; this.statusText = '';
+            this.responseText = ''; this.response = '';
+            this._headers = {}; this._listeners = {};
+        }
+        open(method, url) { this._method = method || 'GET'; this._url = url; this.readyState = 1; }
+        setRequestHeader(k, v) { this._headers[k] = v; }
+        addEventListener(type, fn) { (this._listeners[type] ||= []).push(fn); }
+        send(body = null) {
+            global.fetch(this._url, { method: this._method, headers: this._headers, body }).then(async (res) => {
+                this.status = res.status; this.statusText = res.statusText;
+                this.responseText = await res.text(); this.response = this.responseText;
+                this.readyState = 4;
+                if (typeof this.onreadystatechange === 'function') this.onreadystatechange();
+                if (typeof this.onload === 'function') this.onload();
+                for (const fn of (this._listeners.load || [])) fn({ target: this });
+            }).catch((e) => {
+                this.readyState = 4;
+                if (typeof this.onerror === 'function') this.onerror(e);
+                for (const fn of (this._listeners.error || [])) fn(e);
+            });
+        }
+    };
+
+    // 5. Location, History, Navigator, Screen, Storage, Observers, Events
+    const parseLoc = () => new URL(global.__nnGetHref());
+    global.location = {
+        get href() { return global.__nnGetHref(); },
+        set href(v) { global.__nnNavigate(String(v)); },
+        get protocol() { return parseLoc().protocol; },
+        get host() { return parseLoc().host; },
+        get hostname() { return parseLoc().hostname; },
+        get port() { return parseLoc().port; },
+        get pathname() { return parseLoc().pathname; },
+        get search() { return parseLoc().search; },
+        get hash() { return parseLoc().hash; },
+        get origin() { return parseLoc().origin; },
+        assign(v) { global.__nnNavigate(String(v)); },
+        replace(v) { global.__nnNavigate(String(v)); },
+        reload() { global.__nnNavigate(global.__nnGetHref()); },
+        toString() { return global.__nnGetHref(); }
+    };
+    if (global.document) {
+        Object.defineProperty(global.document, 'location', {
+            get() { return global.location; },
+            set(v) { global.location.href = v; }
+        });
+        global.document.defaultView = global;
+    }
+
+    global.history = {
+        length: 1, state: null,
+        back() {}, forward() {}, go() {},
+        pushState(s) { this.state = s; },
+        replaceState(s) { this.state = s; }
+    };
+
+    global.navigator = {
+        userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) NeoNexus/0.2',
+        appName: 'Neo Nexus',
+        appVersion: '0.2.0',
+        platform: 'MacIntel',
+        vendor: 'Neo Nexus',
+        language: 'en-US',
+        languages: ['en-US', 'en'],
+        cookieEnabled: true,
+        onLine: true,
+        hardwareConcurrency: 8
+    };
+
+    global.screen = { width: 1440, height: 900, availWidth: 1440, availHeight: 875, colorDepth: 24, pixelDepth: 24 };
+
+    global.localStorage = {
+        getItem: (k) => global.__nnLocalGet(String(k)),
+        setItem: (k, v) => global.__nnLocalSet(String(k), String(v)),
+        removeItem: (k) => global.__nnLocalRemove(String(k)),
+        clear: () => global.__nnLocalClear()
+    };
+
+    const _sess = new Map();
+    global.sessionStorage = {
+        get length() { return _sess.size; },
+        getItem: (k) => _sess.has(String(k)) ? _sess.get(String(k)) : null,
+        setItem: (k, v) => { _sess.set(String(k), String(v)); },
+        removeItem: (k) => { _sess.delete(String(k)); },
+        clear: () => { _sess.clear(); },
+        key: (i) => Array.from(_sess.keys())[i] ?? null
+    };
+
+    global.queueMicrotask = (fn) => Promise.resolve().then(fn);
+    global.requestAnimationFrame = (fn) => setTimeout(() => fn(performance.now()), 16);
+    global.cancelAnimationFrame = (id) => clearTimeout(id);
+    global.getComputedStyle = (el) => el ? el.style : {};
+    global.matchMedia = (q) => ({
+        matches: false, media: String(q),
+        addListener() {}, removeListener() {},
+        addEventListener() {}, removeEventListener() {}
+    });
+    global.structuredClone = (v) => JSON.parse(JSON.stringify(v));
+
+    global.crypto = {
+        getRandomValues: (arr) => global.__nnCryptoRandomBytes(arr),
+        randomUUID: () => {
+            const b = new Uint8Array(16);
+            global.__nnCryptoRandomBytes(b);
+            b[6] = (b[6] & 0x0f) | 0x40;
+            b[8] = (b[8] & 0x3f) | 0x80;
+            const hex = Array.from(b, x => x.toString(16).padStart(2, '0')).join('');
+            return `${hex.slice(0,8)}-${hex.slice(8,12)}-${hex.slice(12,16)}-${hex.slice(16,20)}-${hex.slice(20)}`;
+        }
+    };
+
+    class Event {
+        constructor(type, opts = {}) {
+            this.type = String(type);
+            this.bubbles = Boolean(opts.bubbles);
+            this.cancelable = Boolean(opts.cancelable);
+            this.defaultPrevented = false;
+            this.target = null;
+            this.currentTarget = null;
+        }
+        preventDefault() { this.defaultPrevented = true; }
+        stopPropagation() {}
+        stopImmediatePropagation() {}
+    }
+    class CustomEvent extends Event {
+        constructor(type, opts = {}) { super(type, opts); this.detail = opts.detail ?? null; }
+    }
+    global.Event = Event;
+    global.CustomEvent = CustomEvent;
+    global.MouseEvent = Event;
+    global.KeyboardEvent = Event;
+    global.InputEvent = Event;
+
+    class NoopObserver {
+        constructor(cb) { this._cb = cb; }
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+        takeRecords() { return []; }
+    }
+    global.MutationObserver = NoopObserver;
+    global.ResizeObserver = NoopObserver;
+    global.IntersectionObserver = NoopObserver;
+    global.AbortController = class AbortController {
+        constructor() { this.signal = { aborted: false, addEventListener() {}, removeEventListener() {} }; }
+        abort() { this.signal.aborted = true; }
+    };
+
+    global.Node = { ELEMENT_NODE: 1, TEXT_NODE: 3, COMMENT_NODE: 8, DOCUMENT_NODE: 9, DOCUMENT_FRAGMENT_NODE: 11 };
+    global.HTMLElement = function HTMLElement() {};
+    global.Element = function Element() {};
+    global.window = global;
+    global.self = global;
+    global.top = global;
+    global.parent = global;
+    global.frames = global;
+    global.devicePixelRatio = 2;
+})(globalThis);
+)JS";
+
+// ---- Runtime Implementation ----
+
+Runtime::Runtime(KHTMLPart *part, QObject *parent)
+    : QObject(parent), m_part(part) {
+    m_clock.start();
+}
+
+KHTMLPart *Runtime::part() const {
+    return m_part;
+}
+
+Runtime::~Runtime() {
+    clear();
+}
+
+bool Runtime::isExecutionTimedOut() const {
+    return m_evalGuardActive && m_evalGuard.elapsed() > 5000;
+}
+
+void Runtime::ensureInitialized() {
+    if (m_ctx) return;
+
+    m_rt = JS_NewRuntime();
+    JS_SetMemoryLimit(m_rt, 128 * 1024 * 1024);
+    JS_SetMaxStackSize(m_rt, 2 * 1024 * 1024);
+    JS_SetInterruptHandler(m_rt, interruptHandler, this);
+
+    if (g_nodeClassId == 0) {
+        JS_NewClassID(m_rt, &g_nodeClassId);
+    }
+    JS_NewClass(m_rt, g_nodeClassId, &g_nodeClassDef);
+
+    m_ctx = JS_NewContext(m_rt);
+    JS_SetContextOpaque(m_ctx, this);
+
+    m_nodeProto = JS_NewObject(m_ctx);
+    JS_SetPropertyFunctionList(m_ctx, m_nodeProto, g_nodeProtoFuncs,
+                               static_cast<int>(sizeof(g_nodeProtoFuncs) / sizeof(g_nodeProtoFuncs[0])));
+    JS_SetClassProto(m_ctx, g_nodeClassId, JS_DupValue(m_ctx, m_nodeProto));
+
+    installGlobals();
+    installWebBootstrap();
+}
+
+void Runtime::installGlobals() {
+    JSValue global = JS_GetGlobalObject(m_ctx);
+
+    JS_SetPropertyStr(m_ctx, global, "__NexusNodeProto", JS_DupValue(m_ctx, m_nodeProto));
+
+    // document
+    m_documentObj = JS_NewObject(m_ctx);
+    JS_SetPropertyFunctionList(m_ctx, m_documentObj, g_documentFuncs,
+                               static_cast<int>(sizeof(g_documentFuncs) / sizeof(g_documentFuncs[0])));
+    JS_SetPropertyStr(m_ctx, global, "document", JS_DupValue(m_ctx, m_documentObj));
+
+    // console
+    JSValue consoleObj = JS_NewObject(m_ctx);
+    JS_SetPropertyStr(m_ctx, consoleObj, "log", JS_NewCFunctionMagic(m_ctx, jsConsoleLogImpl, "log", 1, JS_CFUNC_generic_magic, 0));
+    JS_SetPropertyStr(m_ctx, consoleObj, "info", JS_NewCFunctionMagic(m_ctx, jsConsoleLogImpl, "info", 1, JS_CFUNC_generic_magic, 1));
+    JS_SetPropertyStr(m_ctx, consoleObj, "warn", JS_NewCFunctionMagic(m_ctx, jsConsoleLogImpl, "warn", 1, JS_CFUNC_generic_magic, 2));
+    JS_SetPropertyStr(m_ctx, consoleObj, "error", JS_NewCFunctionMagic(m_ctx, jsConsoleLogImpl, "error", 1, JS_CFUNC_generic_magic, 3));
+    JS_SetPropertyStr(m_ctx, consoleObj, "debug", JS_NewCFunctionMagic(m_ctx, jsConsoleLogImpl, "debug", 1, JS_CFUNC_generic_magic, 4));
+    JS_SetPropertyStr(m_ctx, global, "console", consoleObj);
+
+    // performance
+    JSValue perfObj = JS_NewObject(m_ctx);
+    JS_SetPropertyStr(m_ctx, perfObj, "now", JS_NewCFunction(m_ctx, jsPerformanceNow, "now", 0));
+    JS_SetPropertyStr(m_ctx, global, "performance", perfObj);
+
+    // Timers & base64 & alerts & window events
+    JS_SetPropertyStr(m_ctx, global, "setTimeout", JS_NewCFunctionMagic(m_ctx, jsSetTimerImpl, "setTimeout", 2, JS_CFUNC_generic_magic, 0));
+    JS_SetPropertyStr(m_ctx, global, "setInterval", JS_NewCFunctionMagic(m_ctx, jsSetTimerImpl, "setInterval", 2, JS_CFUNC_generic_magic, 1));
+    JS_SetPropertyStr(m_ctx, global, "clearTimeout", JS_NewCFunction(m_ctx, jsClearTimer, "clearTimeout", 1));
+    JS_SetPropertyStr(m_ctx, global, "clearInterval", JS_NewCFunction(m_ctx, jsClearTimer, "clearInterval", 1));
+    JS_SetPropertyStr(m_ctx, global, "atob", JS_NewCFunction(m_ctx, jsAtob, "atob", 1));
+    JS_SetPropertyStr(m_ctx, global, "btoa", JS_NewCFunction(m_ctx, jsBtoa, "btoa", 1));
+    JS_SetPropertyStr(m_ctx, global, "alert", JS_NewCFunction(m_ctx, jsWindowAlert, "alert", 1));
+    JS_SetPropertyStr(m_ctx, global, "confirm", JS_NewCFunction(m_ctx, jsWindowConfirm, "confirm", 1));
+    JS_SetPropertyStr(m_ctx, global, "prompt", JS_NewCFunction(m_ctx, jsWindowPrompt, "prompt", 2));
+    JS_SetPropertyStr(m_ctx, global, "scrollTo", JS_NewCFunction(m_ctx, jsWindowScrollTo, "scrollTo", 2));
+    JS_SetPropertyStr(m_ctx, global, "addEventListener", JS_NewCFunction(m_ctx, jsNodeAddEventListener, "addEventListener", 3));
+    JS_SetPropertyStr(m_ctx, global, "removeEventListener", JS_NewCFunction(m_ctx, jsNodeRemoveEventListener, "removeEventListener", 3));
+
+    // Internal native hooks for bootstrap
+    JS_SetPropertyStr(m_ctx, global, "__nnSetStyle", JS_NewCFunction(m_ctx, jsNativeSetStyle, "__nnSetStyle", 3));
+    JS_SetPropertyStr(m_ctx, global, "__nnGetStyle", JS_NewCFunction(m_ctx, jsNativeGetStyle, "__nnGetStyle", 2));
+    JS_SetPropertyStr(m_ctx, global, "__nnFetch", JS_NewCFunction(m_ctx, jsNativeFetch, "__nnFetch", 6));
+    JS_SetPropertyStr(m_ctx, global, "__nnCryptoRandomBytes", JS_NewCFunction(m_ctx, jsCryptoRandomBytes, "__nnCryptoRandomBytes", 1));
+    JS_SetPropertyStr(m_ctx, global, "__nnGetHref", JS_NewCFunction(m_ctx, jsLocationGetHref, "__nnGetHref", 0));
+    JS_SetPropertyStr(m_ctx, global, "__nnNavigate", JS_NewCFunction(m_ctx, jsLocationNavigate, "__nnNavigate", 1));
+    JS_SetPropertyStr(m_ctx, global, "__nnLocalGet", JS_NewCFunctionMagic(m_ctx, jsStorageGet, "__nnLocalGet", 1, JS_CFUNC_generic_magic, 1));
+    JS_SetPropertyStr(m_ctx, global, "__nnLocalSet", JS_NewCFunctionMagic(m_ctx, jsStorageSet, "__nnLocalSet", 2, JS_CFUNC_generic_magic, 1));
+    JS_SetPropertyStr(m_ctx, global, "__nnLocalRemove", JS_NewCFunctionMagic(m_ctx, jsStorageRemove, "__nnLocalRemove", 1, JS_CFUNC_generic_magic, 1));
+    JS_SetPropertyStr(m_ctx, global, "__nnLocalClear", JS_NewCFunctionMagic(m_ctx, jsStorageClear, "__nnLocalClear", 0, JS_CFUNC_generic_magic, 1));
+
+    // Dynamic viewport getters on window
+    const JSCFunctionListEntry winMetrics[] = {
+        JS_CGETSET_MAGIC_DEF("innerWidth", jsWindowMetrics, nullptr, 0),
+        JS_CGETSET_MAGIC_DEF("innerHeight", jsWindowMetrics, nullptr, 1),
+        JS_CGETSET_MAGIC_DEF("outerWidth", jsWindowMetrics, nullptr, 0),
+        JS_CGETSET_MAGIC_DEF("outerHeight", jsWindowMetrics, nullptr, 1),
+        JS_CGETSET_MAGIC_DEF("scrollX", jsWindowMetrics, nullptr, 2),
+        JS_CGETSET_MAGIC_DEF("scrollY", jsWindowMetrics, nullptr, 3),
+        JS_CGETSET_MAGIC_DEF("pageXOffset", jsWindowMetrics, nullptr, 2),
+        JS_CGETSET_MAGIC_DEF("pageYOffset", jsWindowMetrics, nullptr, 3),
+    };
+    JS_SetPropertyFunctionList(m_ctx, global, winMetrics,
+                               static_cast<int>(sizeof(winMetrics) / sizeof(winMetrics[0])));
+
+    JS_FreeValue(m_ctx, global);
+}
+
+void Runtime::installWebBootstrap() {
+    JSValue res = JS_Eval(m_ctx, kWebBootstrapJS, std::strlen(kWebBootstrapJS),
+                          "<nexus-bootstrap>", JS_EVAL_TYPE_GLOBAL);
+    if (JS_IsException(res)) {
+        reportException(QStringLiteral("bootstrap"));
+    }
+    JS_FreeValue(m_ctx, res);
+}
+
+void Runtime::clearTimersAndRequests() {
+    for (auto it = m_timers.begin(); it != m_timers.end(); ++it) {
+        if (it.value().timer) {
+            it.value().timer->stop();
+            it.value().timer->deleteLater();
+        }
+        if (m_ctx) {
+            JS_FreeValue(m_ctx, it.value().callback);
+        }
+    }
+    m_timers.clear();
+
+    for (FetchEntry *fe : m_fetches) {
+        if (fe->reply) {
+            fe->reply->disconnect(this);
+            fe->reply->abort();
+            fe->reply->deleteLater();
+        }
+        if (m_ctx) {
+            JS_FreeValue(m_ctx, fe->resolveFn);
+            JS_FreeValue(m_ctx, fe->rejectFn);
+        }
+        delete fe;
+    }
+    m_fetches.clear();
+}
+
+void Runtime::clearListeners() {
+    for (const auto &rec : m_listeners) {
+        if (m_ctx) {
+            JS_FreeValue(m_ctx, rec.callback);
+        }
+    }
+    m_listeners.clear();
+}
+
+void Runtime::clear() {
+    clearTimersAndRequests();
+    clearListeners();
+    m_sessionStorage.clear();
+
+    if (m_ctx) {
+        JS_FreeValue(m_ctx, m_documentObj);
+        m_documentObj = JS_UNDEFINED;
+        JS_FreeValue(m_ctx, m_nodeProto);
+        m_nodeProto = JS_UNDEFINED;
+        JS_FreeContext(m_ctx);
+        m_ctx = nullptr;
+    }
+    if (m_rt) {
+        JS_FreeRuntime(m_rt);
+        m_rt = nullptr;
+    }
+}
+
+JSValue Runtime::wrapNode(DOM::NodeImpl *node) {
+    if (!node || !m_ctx) return JS_NULL;
+    if (node->nodeType() == DOM::Node::DOCUMENT_NODE) {
+        return JS_DupValue(m_ctx, m_documentObj);
+    }
+    JSValue obj = JS_NewObjectClass(m_ctx, g_nodeClassId);
+    if (JS_IsException(obj)) return obj;
+    node->ref();
+    JS_SetOpaque(obj, node);
+    return obj;
+}
+
+DOM::NodeImpl *Runtime::unwrapNode(JSValueConst val) const {
+    if (!m_ctx || !JS_IsObject(val)) return nullptr;
+    return static_cast<DOM::NodeImpl *>(JS_GetOpaque(val, g_nodeClassId));
+}
+
+void Runtime::pumpMicrotasks() {
+    if (!m_rt || !m_ctx) return;
+    JSContext *jobCtx = nullptr;
+    int budget = 512;
+    while (budget-- > 0) {
+        int r = JS_ExecutePendingJob(m_rt, &jobCtx);
+        if (r == 0) break;
+        if (r < 0) {
+            reportException(QStringLiteral("microtask"));
+            break;
+        }
+    }
+}
+
+QVariant Runtime::evaluate(const QString &filename, int /*baseLine*/, const QString &code,
+                           DOM::NodeImpl * /*thisNode*/) {
+    ensureInitialized();
+    const QByteArray src = code.toUtf8();
+    const QByteArray fname = (filename.isEmpty() ? QStringLiteral("<inline>") : filename).toUtf8();
+
+    m_evalGuard.start();
+    m_evalGuardActive = true;
+    JSValue val = JS_Eval(m_ctx, src.constData(), static_cast<size_t>(src.size()),
+                          fname.constData(), JS_EVAL_TYPE_GLOBAL);
+    m_evalGuardActive = false;
+
+    if (JS_IsException(val)) {
+        reportException(filename.isEmpty() ? QStringLiteral("<script>") : filename);
+        JS_FreeValue(m_ctx, val);
+        return QVariant();
+    }
+
+    QVariant result;
+    if (JS_IsBool(val)) {
+        result = (JS_ToBool(m_ctx, val) != 0);
+    } else if (JS_IsNumber(val)) {
+        double d = 0;
+        JS_ToFloat64(m_ctx, &d, val);
+        result = d;
+    } else if (JS_IsString(val)) {
+        result = jsToQString(m_ctx, val);
+    }
+    JS_FreeValue(m_ctx, val);
+
+    pumpMicrotasks();
+    if (m_part && m_part->document().handle()) {
+        static_cast<DOM::DocumentImpl *>(m_part->document().handle())->updateRendering();
+    }
+    return result;
+}
+
+QString Runtime::evaluateForConsole(const QString &code) {
+    ensureInitialized();
+    const QByteArray src = code.toUtf8();
+    m_evalGuard.start();
+    m_evalGuardActive = true;
+    JSValue val = JS_Eval(m_ctx, src.constData(), static_cast<size_t>(src.size()),
+                          "<console>", JS_EVAL_TYPE_GLOBAL);
+    m_evalGuardActive = false;
+
+    if (JS_IsException(val)) {
+        JSValue exc = JS_GetException(m_ctx);
+        const QString err = jsToQString(m_ctx, exc);
+        JS_FreeValue(m_ctx, exc);
+        JS_FreeValue(m_ctx, val);
+        logConsole(QStringLiteral("error"), err);
+        return QStringLiteral("Uncaught ") + err;
+    }
+
+    QString out;
+    if (JS_IsUndefined(val)) {
+        out = QStringLiteral("undefined");
+    } else if (JS_IsNull(val)) {
+        out = QStringLiteral("null");
+    } else if (JS_IsObject(val) && !JS_IsFunction(m_ctx, val)) {
+        JSValue j = JS_JSONStringify(m_ctx, val, JS_UNDEFINED, JS_UNDEFINED);
+        out = (!JS_IsException(j) && JS_IsString(j)) ? jsToQString(m_ctx, j) : jsToQString(m_ctx, val);
+        JS_FreeValue(m_ctx, j);
+    } else {
+        out = jsToQString(m_ctx, val);
+    }
+    JS_FreeValue(m_ctx, val);
+    pumpMicrotasks();
+    if (m_part && m_part->document().handle()) {
+        static_cast<DOM::DocumentImpl *>(m_part->document().handle())->updateRendering();
+    }
+    return out;
+}
+
+DOM::EventListener *Runtime::createHTMLEventHandler(const QString &sourceUrl,
+                                                    const QString & /*name*/,
+                                                    const QString &code,
+                                                    DOM::NodeImpl *node) {
+    ensureInitialized();
+    return new InlineEventListener(this, node, code, sourceUrl);
+}
+
+void Runtime::registerEventListener(DOM::NodeImpl *target, const QString &type,
+                                    JSValueConst callback, bool useCapture) {
+    if (!m_ctx || !target) return;
+    JSValue dup = JS_DupValue(m_ctx, callback);
+    auto *domListener = new CallbackEventListener(this, target, dup);
+    target->addEventListener(DOM::EventName::fromString(DOM::DOMString(type)), domListener, useCapture);
+
+    ListenerRecord rec;
+    rec.target = target;
+    rec.eventType = type;
+    rec.callback = dup;
+    rec.useCapture = useCapture;
+    rec.domListener = domListener;
+    m_listeners.append(rec);
+}
+
+void Runtime::unregisterEventListener(DOM::NodeImpl *target, const QString &type,
+                                      JSValueConst callback, bool useCapture) {
+    if (!m_ctx || !target) return;
+    for (int i = m_listeners.size() - 1; i >= 0; --i) {
+        const auto &rec = m_listeners[i];
+        if (rec.target == target && rec.eventType == type && rec.useCapture == useCapture &&
+            JS_VALUE_GET_PTR(rec.callback) == JS_VALUE_GET_PTR(callback)) {
+            target->removeEventListener(DOM::EventName::fromString(DOM::DOMString(type)),
+                                        rec.domListener, useCapture);
+            JS_FreeValue(m_ctx, rec.callback);
+            m_listeners.removeAt(i);
+        }
+    }
+}
+
+static JSValue buildEventJSObject(JSContext *ctx, Runtime *rt, DOM::Event &evt) {
+    JSValue ev = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, ev, "type", qStringToJS(ctx, evt.type().string()));
+    JS_SetPropertyStr(ctx, ev, "bubbles", JS_NewBool(ctx, evt.bubbles()));
+    JS_SetPropertyStr(ctx, ev, "cancelable", JS_NewBool(ctx, evt.cancelable()));
+    JS_SetPropertyStr(ctx, ev, "defaultPrevented", JS_FALSE);
+    JS_SetPropertyStr(ctx, ev, "target", rt->wrapNode(evt.target().handle()));
+    JS_SetPropertyStr(ctx, ev, "currentTarget", rt->wrapNode(evt.currentTarget().handle()));
+    const char *methods = "(function(e){ e.preventDefault=function(){this.defaultPrevented=true;}; e.stopPropagation=function(){this._stopped=true;}; })";
+    JSValue fn = JS_Eval(ctx, methods, std::strlen(methods), "<ev>", JS_EVAL_TYPE_GLOBAL);
+    if (!JS_IsException(fn)) {
+        JSValue r = JS_Call(ctx, fn, JS_UNDEFINED, 1, &ev);
+        JS_FreeValue(ctx, r);
+    }
+    JS_FreeValue(ctx, fn);
+    return ev;
+}
+
+void Runtime::invokeListener(DOM::NodeImpl *target, JSValueConst callback, DOM::Event &evt) {
+    if (!m_ctx || !JS_IsFunction(m_ctx, callback)) return;
+    JSValue thisObj = target ? wrapNode(target) : JS_GetGlobalObject(m_ctx);
+    JSValue evObj = buildEventJSObject(m_ctx, this, evt);
+
+    m_evalGuard.start();
+    m_evalGuardActive = true;
+    JSValue res = JS_Call(m_ctx, callback, thisObj, 1, &evObj);
+    m_evalGuardActive = false;
+
+    if (JS_IsException(res)) {
+        reportException(QStringLiteral("eventListener"));
+    }
+    JSValue dp = JS_GetPropertyStr(m_ctx, evObj, "defaultPrevented");
+    if (JS_ToBool(m_ctx, dp)) evt.preventDefault();
+    JS_FreeValue(m_ctx, dp);
+
+    JS_FreeValue(m_ctx, res);
+    JS_FreeValue(m_ctx, evObj);
+    JS_FreeValue(m_ctx, thisObj);
+    pumpMicrotasks();
+}
+
+void Runtime::invokeInlineHandler(DOM::NodeImpl *target, const QString &code,
+                                  const QString &sourceUrl, DOM::Event &evt) {
+    ensureInitialized();
+    const QByteArray wrapped = QStringLiteral("(function(event){ %1 })").arg(code).toUtf8();
+    const QByteArray fname = (sourceUrl.isEmpty() ? QStringLiteral("<handler>") : sourceUrl).toUtf8();
+
+    JSValue fn = JS_Eval(m_ctx, wrapped.constData(), static_cast<size_t>(wrapped.size()),
+                         fname.constData(), JS_EVAL_TYPE_GLOBAL);
+    if (JS_IsException(fn)) {
+        reportException(QStringLiteral("inlineHandler"));
+        JS_FreeValue(m_ctx, fn);
+        return;
+    }
+
+    JSValue thisObj = target ? wrapNode(target) : JS_GetGlobalObject(m_ctx);
+    JSValue evObj = buildEventJSObject(m_ctx, this, evt);
+
+    m_evalGuard.start();
+    m_evalGuardActive = true;
+    JSValue res = JS_Call(m_ctx, fn, thisObj, 1, &evObj);
+    m_evalGuardActive = false;
+
+    if (JS_IsException(res)) {
+        reportException(QStringLiteral("inlineHandler"));
+    } else if (JS_IsBool(res) && !JS_ToBool(m_ctx, res)) {
+        evt.preventDefault();
+    }
+    JSValue dp = JS_GetPropertyStr(m_ctx, evObj, "defaultPrevented");
+    if (JS_ToBool(m_ctx, dp)) evt.preventDefault();
+    JS_FreeValue(m_ctx, dp);
+
+    JS_FreeValue(m_ctx, res);
+    JS_FreeValue(m_ctx, evObj);
+    JS_FreeValue(m_ctx, thisObj);
+    JS_FreeValue(m_ctx, fn);
+    pumpMicrotasks();
+}
+
+void Runtime::dispatchWindowEvent(const QString &eventName) {
+    if (!m_ctx) return;
+    auto *doc = docImplFromCtx(m_ctx);
+    for (int i = 0; i < m_listeners.size(); ++i) {
+        if (m_listeners[i].eventType == eventName && m_listeners[i].target == doc) {
+            JSValue cb = JS_DupValue(m_ctx, m_listeners[i].callback);
+            JSValue ev = JS_NewObject(m_ctx);
+            JS_SetPropertyStr(m_ctx, ev, "type", qStringToJS(m_ctx, eventName));
+            JSValue global = JS_GetGlobalObject(m_ctx);
+            JSValue r = JS_Call(m_ctx, cb, global, 1, &ev);
+            if (JS_IsException(r)) reportException(eventName);
+            JS_FreeValue(m_ctx, r);
+            JS_FreeValue(m_ctx, global);
+            JS_FreeValue(m_ctx, ev);
+            JS_FreeValue(m_ctx, cb);
+        }
+    }
+    pumpMicrotasks();
+}
+
+int Runtime::createTimer(JSValueConst callback, int delayMs, bool repeating) {
+    if (!m_ctx) return 0;
+    const int id = m_nextTimerId++;
+    auto *timer = new QTimer(this);
+    timer->setSingleShot(!repeating);
+    timer->setInterval(qMax(1, delayMs));
+
+    TimerEntry entry;
+    entry.timer = timer;
+    entry.callback = JS_DupValue(m_ctx, callback);
+    entry.repeating = repeating;
+    m_timers.insert(id, entry);
+
+    connect(timer, &QTimer::timeout, this, [this, id]() {
+        if (!m_ctx || !m_timers.contains(id)) return;
+        TimerEntry e = m_timers.value(id);
+        JSValue cb = JS_DupValue(m_ctx, e.callback);
+        if (!e.repeating) {
+            cancelTimer(id);
+        }
+        JSValue global = JS_GetGlobalObject(m_ctx);
+        m_evalGuard.start();
+        m_evalGuardActive = true;
+        JSValue res = JS_Call(m_ctx, cb, global, 0, nullptr);
+        m_evalGuardActive = false;
+        if (JS_IsException(res)) {
+            reportException(QStringLiteral("timer"));
+        }
+        JS_FreeValue(m_ctx, res);
+        JS_FreeValue(m_ctx, global);
+        JS_FreeValue(m_ctx, cb);
+        pumpMicrotasks();
+        if (m_part && m_part->document().handle()) {
+            static_cast<DOM::DocumentImpl *>(m_part->document().handle())->updateRendering();
+        }
+    });
+
+    timer->start();
+    return id;
+}
+
+void Runtime::cancelTimer(int id) {
+    if (!m_timers.contains(id)) return;
+    TimerEntry e = m_timers.take(id);
+    if (e.timer) {
+        e.timer->stop();
+        e.timer->deleteLater();
+    }
+    if (m_ctx) {
+        JS_FreeValue(m_ctx, e.callback);
+    }
+}
+
+void Runtime::startFetch(const QString &urlStr, const QString &method,
+                         const QString &headersJson, const QByteArray &body,
+                         JSValueConst resolveFn, JSValueConst rejectFn) {
+    if (!m_ctx) return;
+    QUrl base = m_part ? m_part->url() : QUrl();
+    QUrl target = base.isValid() ? base.resolved(QUrl(urlStr)) : QUrl(urlStr);
+
+    QNetworkRequest req(target);
+    req.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
+                     QNetworkRequest::NoLessSafeRedirectPolicy);
+    req.setHeader(QNetworkRequest::UserAgentHeader,
+                  QStringLiteral("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) NeoNexus/0.2"));
+
+    const QJsonDocument hdoc = QJsonDocument::fromJson(headersJson.toUtf8());
+    if (hdoc.isObject()) {
+        const QJsonObject ho = hdoc.object();
+        for (auto it = ho.begin(); it != ho.end(); ++it) {
+            req.setRawHeader(it.key().toLatin1(), it.value().toString().toLatin1());
+        }
+    }
+
+    auto *nam = KIO::TransferJob::networkManager();
+    QNetworkReply *reply = nullptr;
+    if (method == QLatin1String("POST")) reply = nam->post(req, body);
+    else if (method == QLatin1String("PUT")) reply = nam->put(req, body);
+    else if (method == QLatin1String("DELETE")) reply = nam->deleteResource(req);
+    else if (method == QLatin1String("HEAD")) reply = nam->head(req);
+    else reply = nam->get(req);
+
+    auto *fe = new FetchEntry();
+    fe->reply = reply;
+    fe->resolveFn = JS_DupValue(m_ctx, resolveFn);
+    fe->rejectFn = JS_DupValue(m_ctx, rejectFn);
+    m_fetches.append(fe);
+
+    connect(reply, &QNetworkReply::finished, this, [this, fe]() {
+        m_fetches.removeAll(fe);
+        QNetworkReply *r = fe->reply;
+        if (!m_ctx || !r) {
+            if (r) r->deleteLater();
+            delete fe;
+            return;
+        }
+
+        const int status = r->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        const QString statusText = r->attribute(QNetworkRequest::HttpReasonPhraseAttribute).toString();
+        const QByteArray data = r->readAll();
+
+        if (r->error() != QNetworkReply::NoError && status == 0) {
+            JSValue errArg = qStringToJS(m_ctx, r->errorString());
+            JSValue ret = JS_Call(m_ctx, fe->rejectFn, JS_UNDEFINED, 1, &errArg);
+            JS_FreeValue(m_ctx, ret);
+            JS_FreeValue(m_ctx, errArg);
+        } else {
+            JSValue resObj = JS_NewObject(m_ctx);
+            JS_SetPropertyStr(m_ctx, resObj, "status", JS_NewInt32(m_ctx, status > 0 ? status : 200));
+            JS_SetPropertyStr(m_ctx, resObj, "statusText", qStringToJS(m_ctx, statusText));
+            JS_SetPropertyStr(m_ctx, resObj, "url", qStringToJS(m_ctx, r->url().toString()));
+            JS_SetPropertyStr(m_ctx, resObj, "body", qStringToJS(m_ctx, QString::fromUtf8(data)));
+            JSValue hdrs = JS_NewObject(m_ctx);
+            for (const auto &pair : r->rawHeaderPairs()) {
+                JS_SetPropertyStr(m_ctx, hdrs, pair.first.toLower().constData(),
+                                  qStringToJS(m_ctx, QString::fromLatin1(pair.second)));
+            }
+            JS_SetPropertyStr(m_ctx, resObj, "headers", hdrs);
+
+            JSValue ret = JS_Call(m_ctx, fe->resolveFn, JS_UNDEFINED, 1, &resObj);
+            if (JS_IsException(ret)) reportException(QStringLiteral("fetch"));
+            JS_FreeValue(m_ctx, ret);
+            JS_FreeValue(m_ctx, resObj);
+        }
+
+        JS_FreeValue(m_ctx, fe->resolveFn);
+        JS_FreeValue(m_ctx, fe->rejectFn);
+        r->deleteLater();
+        delete fe;
+        pumpMicrotasks();
+    });
+}
+
+void Runtime::logConsole(const QString &level, const QString &text) {
+    ConsoleHub::instance().emitLog(m_part, level, text);
+}
+
+void Runtime::reportException(const QString &contextLabel) {
+    if (!m_ctx) return;
+    JSValue exc = JS_GetException(m_ctx);
+    QString msg = jsToQString(m_ctx, exc);
+    if (JS_IsObject(exc)) {
+        JSValue stack = JS_GetPropertyStr(m_ctx, exc, "stack");
+        if (!JS_IsUndefined(stack) && !JS_IsException(stack)) {
+            const QString st = jsToQString(m_ctx, stack);
+            if (!st.isEmpty()) msg += QLatin1Char('\n') + st.left(300);
+        }
+        JS_FreeValue(m_ctx, stack);
+    }
+    JS_FreeValue(m_ctx, exc);
+    logConsole(QStringLiteral("error"), QStringLiteral("[%1] %2").arg(contextLabel, msg));
+}
+
+} // namespace JS
+} // namespace NeoNexus

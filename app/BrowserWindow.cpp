@@ -1,192 +1,944 @@
 #include "BrowserWindow.h"
 #include "Settings.h"
-#include "SettingsDialog.h"
+#include "SettingsPage.h"
 
+#include <NexusJSRuntime.h>
+#include <ecma/kjs_proxy.h>
 #include <khtml_part.h>
 #include <khtmlview.h>
 #include <dom/html_document.h>
 #include <dom/dom_element.h>
 
 #include <QAction>
+#include <QApplication>
+#include <QDateTime>
 #include <QDockWidget>
 #include <QFileInfo>
+#include <QHBoxLayout>
 #include <QKeySequence>
+#include <QLabel>
 #include <QLineEdit>
 #include <QMenu>
 #include <QMenuBar>
+#include <QPalette>
 #include <QPlainTextEdit>
 #include <QProgressBar>
+#include <QPushButton>
 #include <QStatusBar>
+#include <QStyleHints>
 #include <QTabBar>
 #include <QTabWidget>
-#include <QToolBar>
+#include <QVBoxLayout>
 
 namespace NeoNexus {
 
 static QString welcomeHtml() {
+    auto &cfg = BrowserSettings::instance();
+    const QString engineBadge = (cfg.jsEngine() == BrowserSettings::JsEngine::NexusJS)
+        ? QStringLiteral("NEXUSJS · ES2023+")
+        : QStringLiteral("LEGACY KJS · ES5");
+
     return QStringLiteral(R"HTML(<!DOCTYPE html>
 <html>
 <head>
 <meta charset="utf-8">
-<title>Neo Nexus — Welcome</title>
+<title>Neo Nexus — Dashboard</title>
 <style>
 body {
     margin: 0;
-    padding: 40px 24px;
-    font-family: -apple-system, Helvetica, Arial, sans-serif;
-    background-color: #0f172a;
+    padding: 36px 24px;
+    font-family: -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif;
+    background-color: #0b1120;
     color: #e2e8f0;
-    line-height: 1.6;
+    line-height: 1.55;
 }
-.card {
-    max-width: 760px;
+.wrap {
+    max-width: 820px;
     margin: 0 auto;
-    background-color: #1e293b;
-    border: 1px solid #334155;
-    padding: 32px;
 }
-h1 {
-    margin-top: 0;
-    color: #38bdf8;
-    font-size: 32px;
+.hero {
+    background-color: #131c31;
+    border: 1px solid #24324d;
+    padding: 30px 32px;
+    margin-bottom: 18px;
+}
+.badges {
+    margin-bottom: 14px;
 }
 .badge {
     display: inline-block;
-    background-color: #0284c7;
-    color: #ffffff;
+    background-color: #0ea5e9;
+    color: #082f49;
     padding: 4px 10px;
-    font-size: 12px;
+    font-size: 11px;
     font-weight: bold;
-    margin-right: 8px;
+    letter-spacing: 0.4px;
+    margin-right: 6px;
 }
-.search-box {
-    margin: 22px 0;
-    padding: 16px;
-    background-color: #0f172a;
+.badge.alt {
+    background-color: #1e293b;
+    color: #7dd3fc;
     border: 1px solid #334155;
 }
-.search-box input[type="text"] {
-    width: 72%;
-    padding: 8px 10px;
+h1 {
+    margin: 0 0 8px 0;
+    color: #f8fafc;
+    font-size: 30px;
+}
+.lead {
+    color: #94a3b8;
+    margin: 0 0 22px 0;
     font-size: 15px;
 }
-.search-box input[type="submit"] {
-    padding: 8px 16px;
-    font-size: 15px;
+.search-panel {
+    background-color: #0b1120;
+    border: 1px solid #24324d;
+    padding: 14px 16px;
+    margin-bottom: 18px;
 }
-.grid {
+.search-panel input[type="text"] {
+    width: 74%;
+    padding: 9px 12px;
+    font-size: 15px;
+    background-color: #ffffff;
+    color: #0f172a;
+    border: 1px solid #cbd5e1;
+}
+.search-panel input[type="submit"] {
+    padding: 9px 18px;
+    font-size: 14px;
+    font-weight: bold;
+    background-color: #0ea5e9;
+    color: #ffffff;
+    border: 1px solid #0284c7;
+    cursor: pointer;
+}
+.quick-links {
+    margin-top: 10px;
+    font-size: 13px;
+}
+.quick-links a {
+    display: inline-block;
+    background-color: #1e293b;
+    border: 1px solid #334155;
+    color: #7dd3fc;
+    padding: 6px 12px;
+    margin-right: 8px;
+    margin-top: 6px;
+    text-decoration: none;
+}
+.quick-links a:hover {
+    background-color: #27354d;
+}
+.card {
+    background-color: #131c31;
+    border: 1px solid #24324d;
+    padding: 22px 26px;
+    margin-bottom: 18px;
+}
+.card h2 {
+    margin: 0 0 12px 0;
+    font-size: 17px;
+    color: #38bdf8;
+}
+table.grid {
     width: 100%;
     border-collapse: collapse;
-    margin-top: 20px;
 }
-.grid td, .grid th {
-    border: 1px solid #334155;
-    padding: 10px 12px;
+table.grid th, table.grid td {
+    border: 1px solid #24324d;
+    padding: 9px 12px;
     text-align: left;
+    font-size: 13px;
 }
-.grid th {
-    background-color: #0f172a;
+table.grid th {
+    background-color: #0b1120;
     color: #7dd3fc;
 }
 #js-status {
-    margin-top: 20px;
-    padding: 12px 16px;
+    margin-top: 14px;
+    padding: 12px 14px;
     background-color: #064e3b;
     border: 1px solid #10b981;
     color: #a7f3d0;
+    font-size: 13px;
     font-weight: bold;
 }
-a { color: #38bdf8; }
+.interactive-row {
+    margin-top: 12px;
+}
+.interactive-row button {
+    padding: 7px 14px;
+    font-size: 13px;
+    background-color: #1e293b;
+    color: #f8fafc;
+    border: 1px solid #475569;
+    cursor: pointer;
+}
 </style>
 </head>
 <body>
-<div class="card">
-    <span class="badge">NEO NEXUS 0.1</span>
-    <span class="badge">KHTML + QT 6</span>
-    <span class="badge">ZERO GECKO / ZERO CHROMIUM</span>
-    <h1>Neo Nexus Browser Engine</h1>
-    <p>An independent, open-source C++17 web engine continuing the legacy of <strong>KHTML</strong>—decoupled from KDE Frameworks and running natively on Qt 6.</p>
-    <div class="search-box">
-        <form action="https://html.duckduckgo.com/html/" method="get">
-            <input type="text" name="q" placeholder="Search the web with DuckDuckGo..." />
-            <input type="submit" value="Search" />
-        </form>
+<div class="wrap">
+    <div class="hero">
+        <div class="badges">
+            <span class="badge">NEO NEXUS 0.2</span>
+            <span class="badge alt">NEXUSCORE · QT 6</span>
+            <span class="badge alt">%1</span>
+            <span class="badge alt">ZERO GECKO / WEBKIT / CHROMIUM</span>
+        </div>
+        <h1>Neo Nexus</h1>
+        <p class="lead">Independent open-source C++17 browser engine continuing KHTML with modern ES2023+ JavaScript (QuickJS-ng).</p>
+        <div class="search-panel">
+            <form action="https://html.duckduckgo.com/html/" method="get">
+                <input type="text" name="q" placeholder="Search the web with DuckDuckGo..." />
+                <input type="submit" value="Search" />
+            </form>
+            <div class="quick-links">
+                <a href="https://html.duckduckgo.com/html/">DuckDuckGo</a>
+                <a href="https://en.wikipedia.org">Wikipedia</a>
+                <a href="https://news.ycombinator.com">Hacker News</a>
+                <a href="https://www.bing.com">Bing</a>
+                <a href="https://github.com/ShalalaX/neo-nexus">GitHub Repo</a>
+            </div>
+        </div>
+        <div id="js-status">Checking NexusJS ES2023+ runtime...</div>
+        <div class="interactive-row">
+            <button id="demo-btn" type="button">Test Live ES2023+ Event Listener (0 clicks)</button>
+        </div>
     </div>
-    <table class="grid">
-        <tr><th>Subsystem</th><th>Status</th></tr>
-        <tr><td>HTML / DOM / CSS / SVG Renderer</td><td>Active (KHTML C++17 / Qt 6)</td></tr>
-        <tr><td>Networking &amp; TLS</td><td>Active (Qt 6 QNetworkAccessManager)</td></tr>
-        <tr><td>JavaScript Engine</td><td>Active (KJS baseline; QuickJS-ng Phase 2)</td></tr>
-    </table>
-    <div id="js-status">JavaScript check pending...</div>
-    <p style="margin-top: 20px;">Type a URL or search query in the address bar above, or open <strong>Settings</strong> (<code>Cmd+,</code>) to customize your search engine and new tab behavior.</p>
+
+    <div class="card">
+        <h2>Engine Subsystems</h2>
+        <table class="grid">
+            <tr><th>Subsystem</th><th>Implementation</th><th>Status</th></tr>
+            <tr><td>Layout &amp; Rendering</td><td>NexusCore (KHTML C++17 / Qt 6)</td><td>Active</td></tr>
+            <tr><td>JavaScript Runtime</td><td>NexusJS (QuickJS-ng ES2023+ / ES2024)</td><td>Active</td></tr>
+            <tr><td>Networking &amp; Fetch</td><td>Qt 6 QNetworkAccessManager + TLS</td><td>Active</td></tr>
+            <tr><td>Developer Tools</td><td>Live JS Console REPL + Source Inspector (Cmd+Opt+I)</td><td>Active</td></tr>
+        </table>
+    </div>
 </div>
 <script>
-var el = document.getElementById("js-status");
-if (el) {
-    el.innerHTML = "JavaScript Engine Active — DOM manipulation verified! (2 + 2 = " + (2 + 2) + ")";
-}
+(async () => {
+    const features = [];
+    const arrow = (a, b) => a + b;
+    if (arrow(20, 22) === 42) features.push('ES6 Arrows');
+    const [x, ...rest] = [1, 2, 3];
+    if (x === 1 && rest.length === 2) features.push('Destructuring');
+    const map = new Map([['engine', 'NexusJS']]);
+    if (map.get('engine') === 'NexusJS') features.push('Map/Set');
+    const val = await Promise.resolve('async/await');
+    if (val === 'async/await') features.push('Promises & async/await');
+    const uuid = (typeof crypto !== 'undefined' && crypto.randomUUID) ? crypto.randomUUID().slice(0, 8) : 'n/a';
+    const el = document.getElementById('js-status');
+    if (el) {
+        el.textContent = `NexusJS Active (${features.join(' · ')}) · Session ${uuid}`;
+    }
+    let clicks = 0;
+    const btn = document.getElementById('demo-btn');
+    if (btn) {
+        btn.addEventListener('click', () => {
+            clicks += 1;
+            btn.textContent = `Live NexusJS Clicks: ${clicks}`;
+            console.log(`Dashboard button clicked (${clicks})`);
+        });
+    }
+    console.info('Neo Nexus dashboard initialized with NexusJS ES2023+');
+})();
 </script>
 </body>
 </html>
-)HTML");
+)HTML").arg(engineBadge);
+}
+
+static QString buildThemeStylesheet(bool dark) {
+    if (dark) {
+        return QStringLiteral(R"QSS(
+QMainWindow, QWidget#ChromeRoot {
+    background-color: #0b1120;
+    color: #e2e8f0;
+}
+QWidget#NavBar {
+    background-color: #111827;
+    border-bottom: 1px solid #1f2937;
+}
+QWidget#BookmarksBar {
+    background-color: #0f172a;
+    border-bottom: 1px solid #1e293b;
+}
+QPushButton#NavBtn {
+    background-color: transparent;
+    color: #cbd5e1;
+    border: none;
+    border-radius: 14px;
+    font-size: 15px;
+    min-width: 28px;
+    min-height: 28px;
+    padding: 0 6px;
+}
+QPushButton#NavBtn:hover {
+    background-color: #1f2937;
+    color: #ffffff;
+}
+QPushButton#NavBtn:disabled {
+    color: #475569;
+}
+QPushButton#ActionBtn {
+    background-color: #1e293b;
+    color: #e2e8f0;
+    border: 1px solid #334155;
+    border-radius: 14px;
+    font-size: 12px;
+    font-weight: 600;
+    padding: 4px 12px;
+}
+QPushButton#ActionBtn:hover {
+    background-color: #334155;
+    color: #ffffff;
+}
+QFrame#Omnibox {
+    background-color: #1e293b;
+    border: 1px solid #334155;
+    border-radius: 16px;
+}
+QFrame#Omnibox:focus-within {
+    border: 1px solid #38bdf8;
+    background-color: #0f172a;
+}
+QLineEdit#UrlInput {
+    background-color: transparent;
+    color: #f8fafc;
+    border: none;
+    font-size: 13px;
+    padding: 4px 4px;
+    selection-background-color: #0284c7;
+}
+QLabel#ProtoBadge {
+    color: #38bdf8;
+    font-size: 12px;
+    padding-left: 8px;
+    padding-right: 4px;
+}
+QPushButton#BookmarkStar {
+    background-color: transparent;
+    color: #94a3b8;
+    border: none;
+    font-size: 15px;
+    padding: 0 8px 0 4px;
+}
+QPushButton#BookmarkStar:hover {
+    color: #fbbf24;
+}
+QPushButton#BookmarkPill {
+    background-color: transparent;
+    color: #cbd5e1;
+    border: none;
+    border-radius: 10px;
+    padding: 3px 10px;
+    font-size: 12px;
+}
+QPushButton#BookmarkPill:hover {
+    background-color: #1e293b;
+    color: #ffffff;
+}
+QTabWidget#BrowserTabs::pane {
+    border: none;
+    background-color: #0b1120;
+}
+QTabWidget#BrowserTabs > QTabBar {
+    background-color: #0b1120;
+}
+QTabWidget#BrowserTabs > QTabBar::tab {
+    background-color: #111827;
+    color: #94a3b8;
+    border: 1px solid #1e293b;
+    border-bottom: none;
+    border-top-left-radius: 8px;
+    border-top-right-radius: 8px;
+    padding: 7px 14px;
+    margin-top: 4px;
+    margin-left: 4px;
+    min-width: 110px;
+    max-width: 220px;
+}
+QTabWidget#BrowserTabs > QTabBar::tab:selected {
+    background-color: #1e293b;
+    color: #f8fafc;
+    border-color: #334155;
+    font-weight: 600;
+}
+QTabWidget#BrowserTabs > QTabBar::tab:hover:!selected {
+    background-color: #172033;
+    color: #e2e8f0;
+}
+QPushButton#NewTabCornerBtn {
+    background-color: #1e293b;
+    color: #e2e8f0;
+    border: 1px solid #334155;
+    border-radius: 12px;
+    min-width: 24px;
+    min-height: 24px;
+    margin: 4px 8px;
+    font-weight: bold;
+}
+QPushButton#NewTabCornerBtn:hover {
+    background-color: #0284c7;
+    color: #ffffff;
+}
+QStatusBar {
+    background-color: #0f172a;
+    color: #94a3b8;
+    border-top: 1px solid #1e293b;
+    font-size: 11px;
+}
+QDockWidget {
+    color: #e2e8f0;
+}
+QDockWidget::title {
+    background-color: #111827;
+    padding: 6px 10px;
+    border-top: 1px solid #1f2937;
+    font-weight: 600;
+}
+QPlainTextEdit#ConsoleOutput, QPlainTextEdit#SourceView {
+    background-color: #0b1120;
+    color: #e2e8f0;
+    border: none;
+    font-family: Menlo, Monaco, monospace;
+    font-size: 12px;
+}
+QLineEdit#ConsoleInput {
+    background-color: #111827;
+    color: #38bdf8;
+    border: none;
+    border-top: 1px solid #1f2937;
+    padding: 7px 10px;
+    font-family: Menlo, Monaco, monospace;
+    font-size: 12px;
+}
+/* Keep web page canvases light by default unless page CSS overrides */
+KHTMLView {
+    background-color: #ffffff;
+}
+/* Modern Settings Page */
+QWidget#SettingsPageRoot, QStackedWidget#SettingsContent, QWidget#SettingsSectionBody, QWidget#SettingsPageRoot QScrollArea, QWidget#SettingsPageRoot QScrollArea > QWidget > QWidget {
+    background-color: #0b1120;
+    color: #e2e8f0;
+}
+QWidget#SettingsPageRoot QLabel, QWidget#SettingsPageRoot QCheckBox {
+    color: #e2e8f0;
+    background-color: transparent;
+}
+QFrame#SettingsSidebar {
+    background-color: #111827;
+    border-right: 1px solid #1e293b;
+}
+QLabel#SettingsBrand {
+    font-size: 20px;
+    font-weight: 700;
+    color: #38bdf8;
+}
+QLabel#SettingsBrandSub {
+    font-size: 11px;
+    color: #64748b;
+}
+QListWidget#SettingsNavList {
+    background-color: transparent;
+    color: #cbd5e1;
+    outline: none;
+    font-size: 13px;
+}
+QListWidget#SettingsNavList::item {
+    padding: 9px 10px;
+    border-radius: 8px;
+    margin: 2px 0;
+}
+QListWidget#SettingsNavList::item:selected {
+    background-color: #1e293b;
+    color: #38bdf8;
+    font-weight: 600;
+}
+QListWidget#SettingsNavList::item:hover:!selected {
+    background-color: #172033;
+}
+QLabel#SavedToast {
+    background-color: #064e3b;
+    color: #a7f3d0;
+    border: 1px solid #10b981;
+    border-radius: 8px;
+    padding: 6px 10px;
+    font-size: 12px;
+    font-weight: 600;
+}
+QLabel#SectionHeading {
+    font-size: 24px;
+    font-weight: 700;
+    color: #f8fafc;
+}
+QFrame#SettingsCard {
+    background-color: #131c31;
+    border: 1px solid #24324d;
+    border-radius: 12px;
+}
+QLabel#CardTitle {
+    font-size: 15px;
+    font-weight: 600;
+    color: #f1f5f9;
+}
+QLabel#CardSubtitle {
+    font-size: 12px;
+    color: #94a3b8;
+}
+QWidget#SettingsPageRoot QComboBox, QWidget#SettingsPageRoot QLineEdit {
+    background-color: #0b1120;
+    color: #f8fafc;
+    border: 1px solid #334155;
+    border-radius: 6px;
+    padding: 6px 10px;
+}
+QWidget#SettingsPageRoot QPushButton {
+    background-color: #0284c7;
+    color: #ffffff;
+    border: none;
+    border-radius: 6px;
+    padding: 7px 14px;
+    font-weight: 600;
+}
+QWidget#SettingsPageRoot QPushButton:hover {
+    background-color: #0ea5e9;
+}
+QWidget#SettingsPageRoot QPushButton#DangerButton {
+    background-color: #991b1b;
+}
+QWidget#SettingsPageRoot QPushButton#DangerButton:hover {
+    background-color: #dc2626;
+}
+QWidget#SettingsPageRoot QPushButton#SecondaryButton {
+    background-color: #334155;
+}
+QWidget#SettingsPageRoot QPushButton#SecondaryButton:hover {
+    background-color: #475569;
+}
+QWidget#SettingsPageRoot QListWidget {
+    background-color: #0b1120;
+    color: #e2e8f0;
+    border: 1px solid #24324d;
+    border-radius: 8px;
+}
+)QSS");
+    }
+
+    // Crisp Light Theme
+    return QStringLiteral(R"QSS(
+QMainWindow, QWidget#ChromeRoot {
+    background-color: #f1f5f9;
+    color: #0f172a;
+}
+QWidget#NavBar {
+    background-color: #ffffff;
+    border-bottom: 1px solid #e2e8f0;
+}
+QWidget#BookmarksBar {
+    background-color: #f8fafc;
+    border-bottom: 1px solid #e2e8f0;
+}
+QPushButton#NavBtn {
+    background-color: transparent;
+    color: #334155;
+    border: none;
+    border-radius: 14px;
+    font-size: 15px;
+    min-width: 28px;
+    min-height: 28px;
+    padding: 0 6px;
+}
+QPushButton#NavBtn:hover {
+    background-color: #e2e8f0;
+    color: #0f172a;
+}
+QPushButton#NavBtn:disabled {
+    color: #cbd5e1;
+}
+QPushButton#ActionBtn {
+    background-color: #f1f5f9;
+    color: #0f172a;
+    border: 1px solid #cbd5e1;
+    border-radius: 14px;
+    font-size: 12px;
+    font-weight: 600;
+    padding: 4px 12px;
+}
+QPushButton#ActionBtn:hover {
+    background-color: #e2e8f0;
+}
+QFrame#Omnibox {
+    background-color: #f1f5f9;
+    border: 1px solid #cbd5e1;
+    border-radius: 16px;
+}
+QFrame#Omnibox:focus-within {
+    border: 1px solid #0284c7;
+    background-color: #ffffff;
+}
+QLineEdit#UrlInput {
+    background-color: transparent;
+    color: #0f172a;
+    border: none;
+    font-size: 13px;
+    padding: 4px 4px;
+}
+QLabel#ProtoBadge {
+    color: #0284c7;
+    font-size: 12px;
+    padding-left: 8px;
+    padding-right: 4px;
+}
+QPushButton#BookmarkStar {
+    background-color: transparent;
+    color: #64748b;
+    border: none;
+    font-size: 15px;
+    padding: 0 8px 0 4px;
+}
+QPushButton#BookmarkStar:hover {
+    color: #d97706;
+}
+QPushButton#BookmarkPill {
+    background-color: transparent;
+    color: #334155;
+    border: none;
+    border-radius: 10px;
+    padding: 3px 10px;
+    font-size: 12px;
+}
+QPushButton#BookmarkPill:hover {
+    background-color: #e2e8f0;
+}
+QTabWidget#BrowserTabs::pane {
+    border: none;
+    background-color: #ffffff;
+}
+QTabWidget#BrowserTabs > QTabBar {
+    background-color: #e2e8f0;
+}
+QTabWidget#BrowserTabs > QTabBar::tab {
+    background-color: #e2e8f0;
+    color: #475569;
+    border: 1px solid #cbd5e1;
+    border-bottom: none;
+    border-top-left-radius: 8px;
+    border-top-right-radius: 8px;
+    padding: 7px 14px;
+    margin-top: 4px;
+    margin-left: 4px;
+    min-width: 110px;
+    max-width: 220px;
+}
+QTabWidget#BrowserTabs > QTabBar::tab:selected {
+    background-color: #ffffff;
+    color: #0f172a;
+    font-weight: 600;
+}
+QPushButton#NewTabCornerBtn {
+    background-color: #ffffff;
+    color: #0f172a;
+    border: 1px solid #cbd5e1;
+    border-radius: 12px;
+    min-width: 24px;
+    min-height: 24px;
+    margin: 4px 8px;
+    font-weight: bold;
+}
+QPushButton#NewTabCornerBtn:hover {
+    background-color: #0284c7;
+    color: #ffffff;
+}
+QStatusBar {
+    background-color: #f8fafc;
+    color: #475569;
+    border-top: 1px solid #e2e8f0;
+    font-size: 11px;
+}
+QPlainTextEdit#ConsoleOutput, QPlainTextEdit#SourceView {
+    background-color: #ffffff;
+    color: #0f172a;
+    border: none;
+    font-family: Menlo, Monaco, monospace;
+    font-size: 12px;
+}
+QLineEdit#ConsoleInput {
+    background-color: #f8fafc;
+    color: #0284c7;
+    border: none;
+    border-top: 1px solid #e2e8f0;
+    padding: 7px 10px;
+    font-family: Menlo, Monaco, monospace;
+    font-size: 12px;
+}
+KHTMLView {
+    background-color: #ffffff;
+}
+QWidget#SettingsPageRoot, QStackedWidget#SettingsContent, QWidget#SettingsSectionBody, QWidget#SettingsPageRoot QScrollArea, QWidget#SettingsPageRoot QScrollArea > QWidget > QWidget {
+    background-color: #f8fafc;
+    color: #0f172a;
+}
+QWidget#SettingsPageRoot QLabel, QWidget#SettingsPageRoot QCheckBox {
+    color: #0f172a;
+    background-color: transparent;
+}
+QFrame#SettingsSidebar {
+    background-color: #ffffff;
+    border-right: 1px solid #e2e8f0;
+}
+QLabel#SettingsBrand {
+    font-size: 20px;
+    font-weight: 700;
+    color: #0284c7;
+}
+QLabel#SettingsBrandSub {
+    font-size: 11px;
+    color: #64748b;
+}
+QListWidget#SettingsNavList {
+    background-color: transparent;
+    color: #334155;
+    outline: none;
+    font-size: 13px;
+}
+QListWidget#SettingsNavList::item {
+    padding: 9px 10px;
+    border-radius: 8px;
+    margin: 2px 0;
+}
+QListWidget#SettingsNavList::item:selected {
+    background-color: #e0f2fe;
+    color: #0369a1;
+    font-weight: 600;
+}
+QLabel#SavedToast {
+    background-color: #dcfce7;
+    color: #166534;
+    border: 1px solid #86efac;
+    border-radius: 8px;
+    padding: 6px 10px;
+    font-size: 12px;
+    font-weight: 600;
+}
+QLabel#SectionHeading {
+    font-size: 24px;
+    font-weight: 700;
+    color: #0f172a;
+}
+QFrame#SettingsCard {
+    background-color: #ffffff;
+    border: 1px solid #e2e8f0;
+    border-radius: 12px;
+}
+QLabel#CardTitle {
+    font-size: 15px;
+    font-weight: 600;
+    color: #0f172a;
+}
+QLabel#CardSubtitle {
+    font-size: 12px;
+    color: #64748b;
+}
+QWidget#SettingsPageRoot QComboBox, QWidget#SettingsPageRoot QLineEdit {
+    background-color: #ffffff;
+    color: #0f172a;
+    border: 1px solid #cbd5e1;
+    border-radius: 6px;
+    padding: 6px 10px;
+}
+QWidget#SettingsPageRoot QPushButton {
+    background-color: #0284c7;
+    color: #ffffff;
+    border: none;
+    border-radius: 6px;
+    padding: 7px 14px;
+    font-weight: 600;
+}
+QWidget#SettingsPageRoot QPushButton#DangerButton {
+    background-color: #dc2626;
+}
+QWidget#SettingsPageRoot QPushButton#SecondaryButton {
+    background-color: #64748b;
+}
+)QSS");
 }
 
 BrowserWindow::BrowserWindow(const QUrl &initialUrl, QWidget *parent) : QMainWindow(parent) {
     setupUi();
     setupMenus();
+    applyTheme();
+
     connect(&BrowserSettings::instance(), &BrowserSettings::settingsChanged,
             this, &BrowserWindow::applySettingsToTabs);
-    createTab(initialUrl.isValid() && !initialUrl.isEmpty()
-                  ? initialUrl
-                  : BrowserSettings::instance().resolvedHomeUrl());
+    connect(&BrowserSettings::instance(), &BrowserSettings::bookmarksChanged,
+            this, &BrowserWindow::rebuildBookmarksBar);
+    connect(&NeoNexus::JS::ConsoleHub::instance(), &NeoNexus::JS::ConsoleHub::messageLogged,
+            this, [this](KHTMLPart *senderPart, const QString &level, const QString &msg) {
+        if (!senderPart || senderPart == currentPart()) {
+            appendConsoleLine(level, msg);
+        }
+    });
+
+    const QUrl startUrl = (initialUrl.isValid() && !initialUrl.isEmpty())
+        ? initialUrl
+        : BrowserSettings::instance().resolvedHomeUrl();
+
+    if (startUrl.toString() == QLatin1String("about:settings")) {
+        openSettingsTab();
+    } else {
+        createTab(startUrl);
+    }
 }
 
 void BrowserWindow::setupUi() {
     setWindowTitle(QStringLiteral("Neo Nexus"));
-    resize(1180, 820);
+    resize(1240, 840);
 
-    auto *tb = addToolBar(QStringLiteral("Navigation"));
-    tb->setMovable(false);
+    auto *central = new QWidget(this);
+    central->setObjectName(QStringLiteral("ChromeRoot"));
+    auto *rootLay = new QVBoxLayout(central);
+    rootLay->setContentsMargins(0, 0, 0, 0);
+    rootLay->setSpacing(0);
 
-    m_backAct = tb->addAction(QStringLiteral("←"), this, &BrowserWindow::onBack);
-    m_forwardAct = tb->addAction(QStringLiteral("→"), this, &BrowserWindow::onForward);
-    m_reloadAct = tb->addAction(QStringLiteral("↻"), this, &BrowserWindow::onReload);
-    m_stopAct = tb->addAction(QStringLiteral("✕"), this, &BrowserWindow::onStop);
-    tb->addAction(QStringLiteral("Home"), this, &BrowserWindow::onHome);
+    // 1. Sleek Navigation Bar
+    m_navBar = new QWidget(central);
+    m_navBar->setObjectName(QStringLiteral("NavBar"));
+    auto *navLay = new QHBoxLayout(m_navBar);
+    navLay->setContentsMargins(10, 7, 10, 7);
+    navLay->setSpacing(6);
 
-    m_urlBar = new QLineEdit(this);
+    m_backBtn = new QPushButton(QStringLiteral("←"), m_navBar);
+    m_forwardBtn = new QPushButton(QStringLiteral("→"), m_navBar);
+    m_reloadBtn = new QPushButton(QStringLiteral("↻"), m_navBar);
+    m_homeBtn = new QPushButton(QStringLiteral("⌂"), m_navBar);
+    for (auto *b : { m_backBtn, m_forwardBtn, m_reloadBtn, m_homeBtn }) {
+        b->setObjectName(QStringLiteral("NavBtn"));
+        b->setCursor(Qt::PointingHandCursor);
+        navLay->addWidget(b);
+    }
+    m_backBtn->setToolTip(QStringLiteral("Back (Cmd+[)"));
+    m_forwardBtn->setToolTip(QStringLiteral("Forward (Cmd+])"));
+    m_reloadBtn->setToolTip(QStringLiteral("Reload (Cmd+R)"));
+    m_homeBtn->setToolTip(QStringLiteral("Home"));
+
+    connect(m_backBtn, &QPushButton::clicked, this, &BrowserWindow::onBack);
+    connect(m_forwardBtn, &QPushButton::clicked, this, &BrowserWindow::onForward);
+    connect(m_reloadBtn, &QPushButton::clicked, this, &BrowserWindow::onReload);
+    connect(m_homeBtn, &QPushButton::clicked, this, &BrowserWindow::onHome);
+
+    // Pill Omnibox
+    auto *omnibox = new QFrame(m_navBar);
+    omnibox->setObjectName(QStringLiteral("Omnibox"));
+    auto *omniLay = new QHBoxLayout(omnibox);
+    omniLay->setContentsMargins(4, 2, 4, 2);
+    omniLay->setSpacing(2);
+
+    m_protoBadge = new QLabel(QStringLiteral("⚡"), omnibox);
+    m_protoBadge->setObjectName(QStringLiteral("ProtoBadge"));
+    omniLay->addWidget(m_protoBadge);
+
+    m_urlBar = new QLineEdit(omnibox);
+    m_urlBar->setObjectName(QStringLiteral("UrlInput"));
     m_urlBar->setClearButtonEnabled(true);
     updateUrlPlaceholder();
     connect(m_urlBar, &QLineEdit::returnPressed, this, &BrowserWindow::onAddressEntered);
-    tb->addWidget(m_urlBar);
+    omniLay->addWidget(m_urlBar, 1);
 
-    tb->addAction(QStringLiteral("+ Tab"), this, [this]() {
+    m_bookmarkBtn = new QPushButton(QStringLiteral("☆"), omnibox);
+    m_bookmarkBtn->setObjectName(QStringLiteral("BookmarkStar"));
+    m_bookmarkBtn->setToolTip(QStringLiteral("Bookmark this page"));
+    m_bookmarkBtn->setCursor(Qt::PointingHandCursor);
+    connect(m_bookmarkBtn, &QPushButton::clicked, this, &BrowserWindow::onToggleBookmark);
+    omniLay->addWidget(m_bookmarkBtn);
+
+    navLay->addWidget(omnibox, 1);
+
+    m_devToolsBtn = new QPushButton(QStringLiteral(">_ DevTools"), m_navBar);
+    m_devToolsBtn->setObjectName(QStringLiteral("ActionBtn"));
+    m_devToolsBtn->setToolTip(QStringLiteral("Toggle NexusJS Console & Source Inspector (Cmd+Option+I)"));
+    m_devToolsBtn->setCursor(Qt::PointingHandCursor);
+    connect(m_devToolsBtn, &QPushButton::clicked, this, &BrowserWindow::onToggleDevTools);
+    navLay->addWidget(m_devToolsBtn);
+
+    m_settingsBtn = new QPushButton(QStringLiteral("⚙ Settings"), m_navBar);
+    m_settingsBtn->setObjectName(QStringLiteral("ActionBtn"));
+    m_settingsBtn->setToolTip(QStringLiteral("Open Settings (Cmd+,)"));
+    m_settingsBtn->setCursor(Qt::PointingHandCursor);
+    connect(m_settingsBtn, &QPushButton::clicked, this, &BrowserWindow::onOpenSettings);
+    navLay->addWidget(m_settingsBtn);
+
+    // 2. Bookmarks Bar
+    m_bookmarksBar = new QWidget(central);
+    m_bookmarksBar->setObjectName(QStringLiteral("BookmarksBar"));
+    auto *bmLay = new QHBoxLayout(m_bookmarksBar);
+    bmLay->setContentsMargins(12, 4, 12, 4);
+    bmLay->setSpacing(4);
+    rebuildBookmarksBar();
+
+    // 3. Tabs
+    m_tabs = new QTabWidget(central);
+    m_tabs->setObjectName(QStringLiteral("BrowserTabs"));
+    m_tabs->setTabsClosable(true);
+    m_tabs->setMovable(false);
+    m_tabs->setDocumentMode(true);
+    auto *newTabBtn = new QPushButton(QStringLiteral("+"), m_tabs);
+    newTabBtn->setObjectName(QStringLiteral("NewTabCornerBtn"));
+    newTabBtn->setToolTip(QStringLiteral("New Tab (Cmd+T)"));
+    newTabBtn->setCursor(Qt::PointingHandCursor);
+    connect(newTabBtn, &QPushButton::clicked, this, [this]() {
         createTab(BrowserSettings::instance().resolvedNewTabUrl());
     });
-    tb->addAction(QStringLiteral("Source"), this, &BrowserWindow::onToggleSource);
-    tb->addAction(QStringLiteral("⚙ Settings"), this, &BrowserWindow::onOpenSettings);
-
-    m_tabs = new QTabWidget(this);
-    m_tabs->setTabsClosable(true);
-    m_tabs->setDocumentMode(true);
+    m_tabs->setCornerWidget(newTabBtn, Qt::TopRightCorner);
     connect(m_tabs, &QTabWidget::currentChanged, this, &BrowserWindow::onTabChanged);
     connect(m_tabs, &QTabWidget::tabCloseRequested, this, &BrowserWindow::onTabCloseRequested);
-    setCentralWidget(m_tabs);
 
+    rootLay->addWidget(m_navBar);
+    rootLay->addWidget(m_bookmarksBar);
+    rootLay->addWidget(m_tabs, 1);
+    setCentralWidget(central);
+
+    // Status bar & Progress
     m_progress = new QProgressBar(this);
-    m_progress->setMaximumWidth(160);
+    m_progress->setMaximumWidth(140);
+    m_progress->setMaximumHeight(12);
+    m_progress->setTextVisible(false);
     m_progress->setRange(0, 100);
     m_progress->setVisible(false);
     statusBar()->addPermanentWidget(m_progress);
-    statusBar()->showMessage(QStringLiteral("Neo Nexus ready"));
+    statusBar()->showMessage(QStringLiteral("Neo Nexus 0.2 · NexusJS ES2023+ ready"));
 
-    m_sourceDock = new QDockWidget(QStringLiteral("Page Source / DOM"), this);
-    m_sourceView = new QPlainTextEdit(m_sourceDock);
+    // DevTools Drawer (Console REPL + Page Source)
+    m_devToolsDock = new QDockWidget(QStringLiteral("Neo Nexus DevTools"), this);
+    m_devToolsTabs = new QTabWidget(m_devToolsDock);
+
+    auto *consoleTab = new QWidget(m_devToolsTabs);
+    auto *conLay = new QVBoxLayout(consoleTab);
+    conLay->setContentsMargins(0, 0, 0, 0);
+    conLay->setSpacing(0);
+    m_consoleOutput = new QPlainTextEdit(consoleTab);
+    m_consoleOutput->setObjectName(QStringLiteral("ConsoleOutput"));
+    m_consoleOutput->setReadOnly(true);
+    m_consoleOutput->setPlaceholderText(QStringLiteral("NexusJS ES2023+ console output appears here..."));
+    m_consoleInput = new QLineEdit(consoleTab);
+    m_consoleInput->setObjectName(QStringLiteral("ConsoleInput"));
+    m_consoleInput->setPlaceholderText(QStringLiteral("> Evaluate modern JavaScript (ES2023+) in active tab..."));
+    connect(m_consoleInput, &QLineEdit::returnPressed, this, &BrowserWindow::onConsoleCommand);
+    conLay->addWidget(m_consoleOutput, 1);
+    conLay->addWidget(m_consoleInput);
+    m_devToolsTabs->addTab(consoleTab, QStringLiteral("Console (NexusJS)"));
+
+    m_sourceView = new QPlainTextEdit(m_devToolsTabs);
+    m_sourceView->setObjectName(QStringLiteral("SourceView"));
     m_sourceView->setReadOnly(true);
-    m_sourceDock->setWidget(m_sourceView);
-    addDockWidget(Qt::BottomDockWidgetArea, m_sourceDock);
-    m_sourceDock->hide();
+    m_devToolsTabs->addTab(m_sourceView, QStringLiteral("DOM / Source"));
+
+    m_devToolsDock->setWidget(m_devToolsTabs);
+    addDockWidget(Qt::BottomDockWidgetArea, m_devToolsDock);
+    m_devToolsDock->hide();
 }
 
 void BrowserWindow::setupMenus() {
@@ -232,8 +984,8 @@ void BrowserWindow::setupMenus() {
     zoomResetAct->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_0));
 
     viewMenu->addSeparator();
-    auto *srcAct = viewMenu->addAction(QStringLiteral("Toggle Page Source"), this, &BrowserWindow::onToggleSource);
-    srcAct->setShortcut(QKeySequence(Qt::CTRL | Qt::ALT | Qt::Key_U));
+    auto *devToolsAct = viewMenu->addAction(QStringLiteral("Toggle DevTools Console"), this, &BrowserWindow::onToggleDevTools);
+    devToolsAct->setShortcut(QKeySequence(Qt::CTRL | Qt::ALT | Qt::Key_I));
 
     auto *historyMenu = menuBar()->addMenu(QStringLiteral("&History"));
     auto *backMenuAct = historyMenu->addAction(QStringLiteral("Back"), this, &BrowserWindow::onBack);
@@ -242,7 +994,76 @@ void BrowserWindow::setupMenus() {
     fwdMenuAct->setShortcut(QKeySequence::Forward);
 }
 
+void BrowserWindow::applyTheme() {
+    auto mode = BrowserSettings::instance().themeMode();
+    bool useDark = true;
+    if (mode == BrowserSettings::ThemeMode::Light) {
+        useDark = false;
+    } else if (mode == BrowserSettings::ThemeMode::System) {
+        useDark = (QApplication::palette().color(QPalette::Window).lightness() < 128);
+    }
+    setStyleSheet(buildThemeStylesheet(useDark));
+}
+
+void BrowserWindow::rebuildBookmarksBar() {
+    if (!m_bookmarksBar) return;
+    auto &cfg = BrowserSettings::instance();
+    m_bookmarksBar->setVisible(cfg.showBookmarksBar());
+
+    auto *lay = qobject_cast<QHBoxLayout *>(m_bookmarksBar->layout());
+    if (!lay) return;
+    while (QLayoutItem *item = lay->takeAt(0)) {
+        if (item->widget()) item->widget()->deleteLater();
+        delete item;
+    }
+
+    for (const auto &bm : cfg.bookmarks()) {
+        auto *btn = new QPushButton(bm.title, m_bookmarksBar);
+        btn->setObjectName(QStringLiteral("BookmarkPill"));
+        btn->setToolTip(bm.url);
+        btn->setCursor(Qt::PointingHandCursor);
+        const QString targetUrl = bm.url;
+        connect(btn, &QPushButton::clicked, this, [this, targetUrl]() {
+            navigateTo(targetUrl);
+        });
+        lay->addWidget(btn);
+    }
+    lay->addStretch();
+}
+
+void BrowserWindow::openSettingsTab() {
+    // Reuse existing about:settings tab if already open
+    for (int i = 0; i < m_entries.size(); ++i) {
+        if (m_entries[i].settingsPage) {
+            m_tabs->setCurrentIndex(i);
+            return;
+        }
+    }
+
+    auto *page = new SettingsPage(m_tabs);
+    connect(page, &SettingsPage::openUrlRequested, this, [this](const QString &url) {
+        createTab(BrowserSettings::instance().resolveAddressInput(url));
+    });
+
+    TabEntry entry;
+    entry.settingsPage = page;
+    entry.history.append(QUrl(QStringLiteral("about:settings")));
+    entry.historyIndex = 0;
+    m_entries.append(entry);
+
+    int idx = m_tabs->addTab(page, QStringLiteral("⚙ Settings"));
+    m_tabs->setCurrentIndex(idx);
+    m_urlBar->setText(QStringLiteral("about:settings"));
+    updateSecurityAndBookmarkBadges(QUrl(QStringLiteral("about:settings")));
+    updateNavigationState();
+}
+
 KHTMLPart *BrowserWindow::createTab(const QUrl &url) {
+    if (url.toString() == QLatin1String("about:settings")) {
+        openSettingsTab();
+        return nullptr;
+    }
+
     auto &cfg = BrowserSettings::instance();
 
     auto *part = new KHTMLPart(this, this);
@@ -262,7 +1083,7 @@ KHTMLPart *BrowserWindow::createTab(const QUrl &url) {
     connect(part, &KParts::Part::setWindowCaption, this, [this, part](const QString &caption) {
         int i = m_tabs->indexOf(part->widget());
         if (i >= 0) {
-            m_tabs->setTabText(i, caption.isEmpty() ? QStringLiteral("Neo Nexus") : caption.left(32));
+            m_tabs->setTabText(i, caption.isEmpty() ? QStringLiteral("Neo Nexus") : caption.left(28));
             if (i == m_tabs->currentIndex()) {
                 setWindowTitle(caption.isEmpty() ? QStringLiteral("Neo Nexus") : caption + QStringLiteral(" — Neo Nexus"));
             }
@@ -275,6 +1096,10 @@ KHTMLPart *BrowserWindow::createTab(const QUrl &url) {
 
     connect(part->browserExtension(), &KParts::BrowserExtension::openUrlRequest,
             this, [this, part](const QUrl &reqUrl, const KParts::OpenUrlArguments &, const KParts::BrowserArguments &bargs) {
+        if (reqUrl.toString() == QLatin1String("about:settings")) {
+            openSettingsTab();
+            return;
+        }
         if (bargs.newTab() || bargs.forcesNewWindow()) {
             createTab(reqUrl);
             return;
@@ -290,6 +1115,7 @@ KHTMLPart *BrowserWindow::createTab(const QUrl &url) {
         loadUrlInPart(part, reqUrl);
         if (part == currentPart()) {
             m_urlBar->setText(reqUrl.toString());
+            updateSecurityAndBookmarkBadges(reqUrl);
             updateNavigationState();
         }
     });
@@ -305,7 +1131,8 @@ KHTMLPart *BrowserWindow::createTab(const QUrl &url) {
         if (part == currentPart()) {
             const QUrl actualUrl = part->url();
             if (actualUrl.isValid() && !actualUrl.isEmpty()) {
-                m_urlBar->setText(actualUrl.toString());
+                m_urlBar->setText(actualUrl.toString() == QLatin1String("about:blank") ? QString() : actualUrl.toString());
+                updateSecurityAndBookmarkBadges(actualUrl);
             }
             statusBar()->showMessage(QStringLiteral("Done"));
             updateSourceInspector();
@@ -315,6 +1142,7 @@ KHTMLPart *BrowserWindow::createTab(const QUrl &url) {
     if (url.isValid() && !url.isEmpty()) {
         loadUrlInPart(part, url);
         m_urlBar->setText(url.toString() == QLatin1String("about:blank") ? QString() : url.toString());
+        updateSecurityAndBookmarkBadges(url);
         int i = m_tabs->indexOf(part->widget());
         if (i >= 0 && i < m_entries.size()) {
             m_entries[i].history.append(url);
@@ -362,16 +1190,27 @@ KHTMLPart *BrowserWindow::currentPart() const {
 }
 
 void BrowserWindow::navigateTo(const QString &input) {
-    KHTMLPart *part = currentPart();
-    if (!part) return;
-
     const QUrl url = BrowserSettings::instance().resolveAddressInput(input);
     if (!url.isValid() || url.isEmpty()) return;
+
+    if (url.toString() == QLatin1String("about:settings")) {
+        openSettingsTab();
+        return;
+    }
+
+    KHTMLPart *part = currentPart();
+    if (!part) {
+        // Active tab is about:settings; open a web tab for the navigation
+        createTab(url);
+        return;
+    }
 
     part->browserExtension()->setBrowserArguments(KParts::BrowserArguments());
     loadUrlInPart(part, url);
 
     m_urlBar->setText(url.toString() == QLatin1String("about:blank") ? QString() : url.toString());
+    updateSecurityAndBookmarkBadges(url);
+
     int idx = m_tabs->currentIndex();
     if (idx >= 0 && idx < m_entries.size()) {
         auto &e = m_entries[idx];
@@ -390,13 +1229,18 @@ void BrowserWindow::onAddressEntered() { navigateTo(m_urlBar->text()); }
 void BrowserWindow::onTabChanged(int index) {
     if (index >= 0 && index < m_entries.size()) {
         const auto &e = m_entries[index];
-        QString txt;
-        if (e.historyIndex >= 0 && e.historyIndex < e.history.size()) {
-            txt = e.history[e.historyIndex].toString();
+        QUrl url;
+        if (e.settingsPage) {
+            url = QUrl(QStringLiteral("about:settings"));
+            setWindowTitle(QStringLiteral("Settings — Neo Nexus"));
+        } else if (e.historyIndex >= 0 && e.historyIndex < e.history.size()) {
+            url = e.history[e.historyIndex];
         } else if (e.part) {
-            txt = e.part->url().toString();
+            url = e.part->url();
         }
+        const QString txt = url.toString();
         m_urlBar->setText(txt == QLatin1String("about:blank") ? QString() : txt);
+        updateSecurityAndBookmarkBadges(url);
         updateSourceInspector();
     }
     updateNavigationState();
@@ -405,16 +1249,18 @@ void BrowserWindow::onTabChanged(int index) {
 void BrowserWindow::onTabCloseRequested(int index) {
     if (m_entries.size() <= 1) return;
     if (index >= 0 && index < m_entries.size()) {
-        KHTMLPart *p = m_entries[index].part;
+        auto entry = m_entries[index];
         m_tabs->removeTab(index);
         m_entries.removeAt(index);
-        delete p;
+        delete entry.part;
+        delete entry.settingsPage;
     }
     updateNavigationState();
 }
 
 void BrowserWindow::onReload() {
     if (auto *p = currentPart()) {
+        p->browserExtension()->setBrowserArguments(KParts::BrowserArguments());
         loadUrlInPart(p, p->url());
     }
 }
@@ -427,10 +1273,11 @@ void BrowserWindow::onBack() {
     int idx = m_tabs->currentIndex();
     if (idx < 0 || idx >= m_entries.size()) return;
     auto &e = m_entries[idx];
-    if (e.historyIndex > 0) {
+    if (e.part && e.historyIndex > 0) {
         e.historyIndex--;
         const QUrl url = e.history[e.historyIndex];
         m_urlBar->setText(url.toString() == QLatin1String("about:blank") ? QString() : url.toString());
+        updateSecurityAndBookmarkBadges(url);
         e.part->browserExtension()->setBrowserArguments(KParts::BrowserArguments());
         loadUrlInPart(e.part, url);
     }
@@ -441,10 +1288,11 @@ void BrowserWindow::onForward() {
     int idx = m_tabs->currentIndex();
     if (idx < 0 || idx >= m_entries.size()) return;
     auto &e = m_entries[idx];
-    if (e.historyIndex + 1 < e.history.size()) {
+    if (e.part && e.historyIndex + 1 < e.history.size()) {
         e.historyIndex++;
         const QUrl url = e.history[e.historyIndex];
         m_urlBar->setText(url.toString() == QLatin1String("about:blank") ? QString() : url.toString());
+        updateSecurityAndBookmarkBadges(url);
         e.part->browserExtension()->setBrowserArguments(KParts::BrowserArguments());
         loadUrlInPart(e.part, url);
     }
@@ -456,53 +1304,133 @@ void BrowserWindow::onHome() {
     navigateTo(home.toString());
 }
 
-void BrowserWindow::onToggleSource() {
-    if (m_sourceDock->isVisible()) {
-        m_sourceDock->hide();
-    } else {
+void BrowserWindow::onToggleDevTools() {
+    m_devToolsDock->setVisible(!m_devToolsDock->isVisible());
+    if (m_devToolsDock->isVisible()) {
         updateSourceInspector();
-        m_sourceDock->show();
+        m_consoleInput->setFocus();
     }
 }
 
 void BrowserWindow::onOpenSettings() {
-    SettingsDialog dlg(this);
-    dlg.exec();
+    openSettingsTab();
+}
+
+void BrowserWindow::onToggleBookmark() {
+    auto *p = currentPart();
+    if (!p) return;
+    const QString url = p->url().toString();
+    if (url.isEmpty() || url.startsWith(QLatin1String("about:"))) return;
+
+    auto &cfg = BrowserSettings::instance();
+    if (cfg.isBookmarked(url)) {
+        cfg.removeBookmark(url);
+    } else {
+        QString title = p->htmlDocument().title().string();
+        if (title.isEmpty()) title = p->url().host();
+        cfg.addBookmark(title, url);
+    }
+    updateSecurityAndBookmarkBadges(p->url());
+}
+
+void BrowserWindow::onConsoleCommand() {
+    const QString code = m_consoleInput->text().trimmed();
+    if (code.isEmpty()) return;
+    m_consoleInput->clear();
+    appendConsoleLine(QStringLiteral("cmd"), QStringLiteral("> ") + code);
+
+    auto *p = currentPart();
+    if (!p) {
+        appendConsoleLine(QStringLiteral("warn"), QStringLiteral("No active web tab."));
+        return;
+    }
+    if (auto *proxy = KJSProxy::proxy(p)) {
+        if (auto *rt = proxy->nexusRuntime()) {
+            const QString res = rt->evaluateForConsole(code);
+            appendConsoleLine(QStringLiteral("result"), QStringLiteral("← ") + res);
+            return;
+        }
+    }
+    appendConsoleLine(QStringLiteral("warn"), QStringLiteral("NexusJS runtime unavailable for this tab."));
+}
+
+void BrowserWindow::appendConsoleLine(const QString &level, const QString &text) {
+    if (!m_consoleOutput) return;
+    const QString prefix = (level == QLatin1String("cmd") || level == QLatin1String("result"))
+        ? QString()
+        : QStringLiteral("[%1] ").arg(level.toUpper());
+    m_consoleOutput->appendPlainText(prefix + text);
 }
 
 void BrowserWindow::applySettingsToTabs() {
-    const auto &cfg = BrowserSettings::instance();
+    auto &cfg = BrowserSettings::instance();
+    applyTheme();
     updateUrlPlaceholder();
-    for (const auto &e : m_entries) {
-        if (e.part) {
-            e.part->setJScriptEnabled(cfg.javascriptEnabled());
-            e.part->setAutoloadImages(cfg.autoLoadImages());
-            e.part->setZoomFactor(cfg.defaultZoomPercent());
+    rebuildBookmarksBar();
+    for (const auto &entry : m_entries) {
+        if (entry.part) {
+            entry.part->setJScriptEnabled(cfg.javascriptEnabled());
+            entry.part->setAutoloadImages(cfg.autoLoadImages());
+            entry.part->setZoomFactor(cfg.defaultZoomPercent());
         }
     }
 }
 
 void BrowserWindow::updateUrlPlaceholder() {
     if (!m_urlBar) return;
-    m_urlBar->setPlaceholderText(
-        QStringLiteral("Search with %1 or enter URL...").arg(BrowserSettings::instance().activeSearchEngineName()));
+    const QString engine = BrowserSettings::instance().activeSearchEngineName();
+    m_urlBar->setPlaceholderText(QStringLiteral("Search with %1 or enter URL...").arg(engine));
+}
+
+void BrowserWindow::updateSecurityAndBookmarkBadges(const QUrl &url) {
+    if (m_protoBadge) {
+        const QString scheme = url.scheme().toLower();
+        if (scheme == QLatin1String("https")) {
+            m_protoBadge->setText(QStringLiteral("🔒"));
+            m_protoBadge->setToolTip(QStringLiteral("Secure HTTPS connection"));
+        } else if (scheme == QLatin1String("about")) {
+            m_protoBadge->setText(QStringLiteral("⚡"));
+            m_protoBadge->setToolTip(QStringLiteral("Neo Nexus internal page"));
+        } else {
+            m_protoBadge->setText(QStringLiteral("🌐"));
+            m_protoBadge->setToolTip(url.scheme());
+        }
+    }
+    if (m_bookmarkBtn) {
+        const bool canBookmark = !url.isEmpty() && url.scheme() != QLatin1String("about");
+        m_bookmarkBtn->setEnabled(canBookmark);
+        const bool marked = canBookmark && BrowserSettings::instance().isBookmarked(url.toString());
+        m_bookmarkBtn->setText(marked ? QStringLiteral("★") : QStringLiteral("☆"));
+        m_bookmarkBtn->setToolTip(marked ? QStringLiteral("Remove bookmark") : QStringLiteral("Bookmark this page"));
+    }
 }
 
 void BrowserWindow::updateNavigationState() {
-    int idx = m_tabs ? m_tabs->currentIndex() : -1;
-    bool canBack = false, canFwd = false;
+    int idx = m_tabs->currentIndex();
+    bool canBack = false, canFwd = false, isWeb = false;
     if (idx >= 0 && idx < m_entries.size()) {
-        canBack = m_entries[idx].historyIndex > 0;
-        canFwd = m_entries[idx].historyIndex + 1 < m_entries[idx].history.size();
+        const auto &e = m_entries[idx];
+        isWeb = (e.part != nullptr);
+        canBack = isWeb && (e.historyIndex > 0);
+        canFwd = isWeb && (e.historyIndex + 1 < e.history.size());
     }
-    if (m_backAct) m_backAct->setEnabled(canBack);
-    if (m_forwardAct) m_forwardAct->setEnabled(canFwd);
+    m_backBtn->setEnabled(canBack);
+    m_forwardBtn->setEnabled(canFwd);
+    m_reloadBtn->setEnabled(isWeb);
 }
 
 void BrowserWindow::updateSourceInspector() {
-    if (!m_sourceView) return;
-    if (auto *p = currentPart()) {
+    if (!m_devToolsDock->isVisible()) return;
+    auto *p = currentPart();
+    if (!p) {
+        m_sourceView->setPlainText(QStringLiteral("(Settings page — no HTML DOM)"));
+        return;
+    }
+    DOM::HTMLDocument doc = p->htmlDocument();
+    if (!doc.isNull() && !doc.documentElement().isNull()) {
         m_sourceView->setPlainText(p->documentSource());
+    } else {
+        m_sourceView->setPlainText(QStringLiteral("(No document loaded)"));
     }
 }
 

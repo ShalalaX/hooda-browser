@@ -1,18 +1,25 @@
-#ifndef NEONEXUS_BROWSERWINDOW_H
-#define NEONEXUS_BROWSERWINDOW_H
+#ifndef NEONEXUS_BROWSER_WINDOW_H
+#define NEONEXUS_BROWSER_WINDOW_H
 
 #include <QMainWindow>
 #include <QUrl>
+#include <QVector>
 
-class QLineEdit;
-class QProgressBar;
-class QTabWidget;
+class KHTMLPart;
 class QAction;
 class QDockWidget;
+class QLabel;
+class QLineEdit;
 class QPlainTextEdit;
-class KHTMLPart;
+class QProgressBar;
+class QPushButton;
+class QTabWidget;
+class QToolBar;
+class QWidget;
 
 namespace NeoNexus {
+
+class SettingsPage;
 
 class BrowserWindow : public QMainWindow {
     Q_OBJECT
@@ -21,11 +28,9 @@ public:
     ~BrowserWindow() override = default;
 
     KHTMLPart *createTab(const QUrl &url = QUrl());
-    void navigateTo(const QString &input);
-    void loadUrlInPart(KHTMLPart *part, const QUrl &url);
-    void loadWelcomePage(KHTMLPart *part);
-    void loadBlankPage(KHTMLPart *part);
     KHTMLPart *currentPart() const;
+    void navigateTo(const QString &urlOrQuery);
+    void openSettingsTab();
 
 private Q_SLOTS:
     void onAddressEntered();
@@ -36,35 +41,57 @@ private Q_SLOTS:
     void onBack();
     void onForward();
     void onHome();
-    void onToggleSource();
+    void onToggleDevTools();
     void onOpenSettings();
+    void onToggleBookmark();
+    void onConsoleCommand();
     void applySettingsToTabs();
+    void rebuildBookmarksBar();
 
 private:
-    void setupUi();
-    void setupMenus();
-    void updateNavigationState();
-    void updateSourceInspector();
-    void updateUrlPlaceholder();
-
     struct TabEntry {
-        KHTMLPart *part = nullptr;
-        QList<QUrl> history;
+        KHTMLPart *part = nullptr;        // nullptr for native UI tabs like about:settings
+        SettingsPage *settingsPage = nullptr;
+        QVector<QUrl> history;
         int historyIndex = -1;
     };
 
+    void setupUi();
+    void setupMenus();
+    void applyTheme();
+    void loadUrlInPart(KHTMLPart *part, const QUrl &url);
+    void loadWelcomePage(KHTMLPart *part);
+    void loadBlankPage(KHTMLPart *part);
+    void updateNavigationState();
+    void updateSourceInspector();
+    void updateUrlPlaceholder();
+    void updateSecurityAndBookmarkBadges(const QUrl &url);
+    void appendConsoleLine(const QString &level, const QString &text);
+
+    QWidget *m_navBar = nullptr;
+    QWidget *m_bookmarksBar = nullptr;
     QTabWidget *m_tabs = nullptr;
+
+    QPushButton *m_backBtn = nullptr;
+    QPushButton *m_forwardBtn = nullptr;
+    QPushButton *m_reloadBtn = nullptr;
+    QPushButton *m_homeBtn = nullptr;
+    QLabel *m_protoBadge = nullptr;
     QLineEdit *m_urlBar = nullptr;
+    QPushButton *m_bookmarkBtn = nullptr;
+    QPushButton *m_devToolsBtn = nullptr;
+    QPushButton *m_settingsBtn = nullptr;
+
     QProgressBar *m_progress = nullptr;
-    QAction *m_backAct = nullptr;
-    QAction *m_forwardAct = nullptr;
-    QAction *m_reloadAct = nullptr;
-    QAction *m_stopAct = nullptr;
-    QDockWidget *m_sourceDock = nullptr;
+    QDockWidget *m_devToolsDock = nullptr;
+    QTabWidget *m_devToolsTabs = nullptr;
+    QPlainTextEdit *m_consoleOutput = nullptr;
+    QLineEdit *m_consoleInput = nullptr;
     QPlainTextEdit *m_sourceView = nullptr;
-    QList<TabEntry> m_entries;
+
+    QVector<TabEntry> m_entries;
 };
 
 } // namespace NeoNexus
 
-#endif // NEONEXUS_BROWSERWINDOW_H
+#endif // NEONEXUS_BROWSER_WINDOW_H

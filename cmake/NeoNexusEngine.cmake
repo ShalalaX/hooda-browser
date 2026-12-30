@@ -110,6 +110,8 @@ set(NEONEXUS_COMPAT_SRCS
     neonexus/compat/kio_qt6.cpp
     neonexus/compat/khtml_debug.cpp
     neonexus/compat/neonexus_stubs.cpp
+    neonexus/js/NexusJSRuntime.cpp
+    neonexus/js/NexusJSRuntime.h
     src/html/ksslkeygen.h
     neonexus/compat/kjob.h
     neonexus/compat/kio/jobclasses.h
@@ -564,6 +566,7 @@ target_compile_definitions(neonexus_engine
 target_include_directories(neonexus_engine
     PUBLIC
         "${CMAKE_CURRENT_SOURCE_DIR}/neonexus/compat"
+        "${CMAKE_CURRENT_SOURCE_DIR}/neonexus/js"
         "${CMAKE_CURRENT_BINARY_DIR}"
         "${KHTML_BIN}"
         "${KHTML_SRC}"
@@ -603,6 +606,7 @@ target_compile_options(neonexus_engine PRIVATE
 target_link_libraries(neonexus_engine
     PUBLIC
         neonexus_kjs
+        neonexus_quickjs
         Qt6::Core
         Qt6::Gui
         Qt6::Widgets

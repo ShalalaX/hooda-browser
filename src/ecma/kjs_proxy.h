@@ -53,6 +53,14 @@ namespace khtml
 class ChildFrame;
 }
 
+namespace NeoNexus
+{
+namespace JS
+{
+class Runtime;
+}
+}
+
 /**
  * @internal
  *
@@ -71,6 +79,7 @@ public:
     DOM::EventListener *createHTMLEventHandler(QString sourceUrl, QString name, QString code, DOM::NodeImpl *node, bool svg = false);
     void finishedWithEvent(const DOM::Event &event);
     KJS::Interpreter *interpreter();
+    NeoNexus::JS::Runtime *nexusRuntime();
 
     bool isRunningScript();
 
@@ -95,6 +104,7 @@ private:
     int m_handlerLineno;
 
     KJS::ScriptInterpreter *m_script;
+    NeoNexus::JS::Runtime *m_nexusJs;
 #ifdef KJS_DEBUGGER
     WTF::RefPtr<KJSDebugger::DebugWindow> m_debugWindow;
 #endif

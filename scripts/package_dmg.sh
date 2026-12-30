@@ -5,7 +5,7 @@ ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 BUILD_DIR="${ROOT_DIR}/build"
 STAGE_DIR="/tmp/neonexus_dmg_stage"
 APP_NAME="Neo Nexus.app"
-DMG_NAME="NeoNexus-0.1.0-arm64.dmg"
+DMG_NAME="NeoNexus-0.2.0-arm64.dmg"
 DMG_PATH="${ROOT_DIR}/${DMG_NAME}"
 
 echo "==> Building ${APP_NAME}..."
