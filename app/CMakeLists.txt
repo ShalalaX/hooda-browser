@@ -11,16 +11,16 @@ set(NEONEXUS_APP_SRCS
 )
 
 if(APPLE)
-    list(APPEND NEONEXUS_APP_SRCS NeoNexus.icns)
+    list(APPEND NEONEXUS_APP_SRCS Hooda.icns)
     add_executable(neo-nexus MACOSX_BUNDLE ${NEONEXUS_APP_SRCS})
-    set_source_files_properties(NeoNexus.icns PROPERTIES
+    set_source_files_properties(Hooda.icns PROPERTIES
         MACOSX_PACKAGE_LOCATION "Resources"
     )
     set_target_properties(neo-nexus PROPERTIES
         AUTOMOC ON
         OUTPUT_NAME "Hooda"
         MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/Info.plist.in"
-        MACOSX_BUNDLE_ICON_FILE "NeoNexus.icns"
+        MACOSX_BUNDLE_ICON_FILE "Hooda.icns"
         MACOSX_BUNDLE_GUI_IDENTIFIER "org.hooda.browser"
         MACOSX_BUNDLE_BUNDLE_NAME "Hooda"
         MACOSX_BUNDLE_BUNDLE_VERSION "0.3.0"

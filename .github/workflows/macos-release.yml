@@ -1,0 +1,84 @@
+name: Build macOS Apple Silicon Installer (.dmg)
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "GitHub Release tag to attach Hooda-0.3.0-arm64.dmg to (leave empty to skip upload)"
+        required: false
+        default: "v0.3.0"
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos-arm64:
+    runs-on: macos-14
+
+    steps:
+      - name: Checkout Hooda
+        uses: actions/checkout@v4
+
+      - name: Install minimal Qt 6 & build prerequisites (zero qtwebengine)
+        run: |
+          brew update
+          brew install cmake ninja qtbase qt5compat libpng jpeg-turbo giflib openssl gperf
+
+      - name: Generate native full-square Hooda.icns via iconutil
+        run: |
+          ICONSET="/tmp/Hooda.iconset"
+          rm -rf "${ICONSET}"
+          mkdir -p "${ICONSET}"
+          SRC="logo/png/hooda-icon-1024.png"
+          sips -z 16 16     "${SRC}" --out "${ICONSET}/icon_16x16.png"
+          sips -z 32 32     "${SRC}" --out "${ICONSET}/icon_16x16@2x.png"
+          sips -z 32 32     "${SRC}" --out "${ICONSET}/icon_32x32.png"
+          sips -z 64 64     "${SRC}" --out "${ICONSET}/icon_32x32@2x.png"
+          sips -z 128 128   "${SRC}" --out "${ICONSET}/icon_128x128.png"
+          sips -z 256 256   "${SRC}" --out "${ICONSET}/icon_128x128@2x.png"
+          sips -z 256 256   "${SRC}" --out "${ICONSET}/icon_256x256.png"
+          sips -z 512 512   "${SRC}" --out "${ICONSET}/icon_256x256@2x.png"
+          sips -z 512 512   "${SRC}" --out "${ICONSET}/icon_512x512.png"
+          cp "${SRC}"                      "${ICONSET}/icon_512x512@2x.png"
+          iconutil -c icns "${ICONSET}" -o app/Hooda.icns
+          ls -lh app/Hooda.icns
+
+      - name: Configure & Build Hooda (macOS arm64)
+        run: |
+          cmake -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="$(brew --prefix qtbase);$(brew --prefix qt5compat)"
+          cmake --build build --target neo-nexus -j"$(sysctl -n hw.ncpu)"
+
+      - name: Run Headless Self-Test (macOS)
+        run: |
+          QT_QPA_PLATFORM=offscreen "./build/app/Hooda.app/Contents/MacOS/Hooda" --self-test
+
+      - name: Package & Ad-Hoc Sign Hooda-0.3.0-arm64.dmg
+        run: |
+          chmod +x scripts/package_dmg.sh
+          ./scripts/package_dmg.sh
+
+      - name: Upload DMG Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Hooda-0.3.0-arm64-dmg
+          path: Hooda-0.3.0-arm64.dmg
+
+      - name: Attach .dmg Installer to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ github.event.inputs.release_tag }}"
+          if [ -z "$TAG" ] && [ "${{ github.ref_type }}" = "tag" ]; then
+            TAG="${{ github.ref_name }}"
+          fi
+          if [ -n "$TAG" ]; then
+            if ! gh release view "$TAG" >/dev/null 2>&1; then
+              gh release create "$TAG" --title "Hooda $TAG" --generate-notes
+            fi
+            gh release upload "$TAG" Hooda-0.3.0-arm64.dmg --clobber
+          fi
