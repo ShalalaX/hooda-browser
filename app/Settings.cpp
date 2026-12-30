@@ -67,7 +67,7 @@ void BrowserSettings::load() {
             { QStringLiteral("Wikipedia"),   QStringLiteral("https://en.wikipedia.org") },
             { QStringLiteral("Hacker News"), QStringLiteral("https://news.ycombinator.com") },
             { QStringLiteral("Bing"),        QStringLiteral("https://www.bing.com") },
-            { QStringLiteral("Hooda GitHub"), QStringLiteral("https://github.com/ShalalaX/neo-nexus") }
+            { QStringLiteral("Hooda GitHub"), QStringLiteral("https://github.com/ShalalaX/hooda-browser") }
         };
     }
 

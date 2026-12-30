@@ -574,7 +574,7 @@ QWidget *SettingsPage::buildAboutSection() {
     auto *ghBtn = new QPushButton(QStringLiteral("Open repository on GitHub"), techCard);
     qobject_cast<QVBoxLayout *>(techCard->layout())->addWidget(ghBtn, 0, Qt::AlignLeft);
     connect(ghBtn, &QPushButton::clicked, this, [this]() {
-        Q_EMIT openUrlRequested(QStringLiteral("https://github.com/ShalalaX/neo-nexus"));
+        Q_EMIT openUrlRequested(QStringLiteral("https://github.com/ShalalaX/hooda-browser"));
     });
     lay->addWidget(techCard);
     lay->addStretch();

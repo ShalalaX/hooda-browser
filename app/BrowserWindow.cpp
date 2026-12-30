@@ -179,7 +179,7 @@ html, body {
             <a href="https://html.duckduckgo.com/html/">DuckDuckGo</a>
             <a href="https://en.wikipedia.org">Wikipedia</a>
             <a href="https://news.ycombinator.com">Hacker News</a>
-            <a href="https://github.com/ShalalaX/neo-nexus">GitHub</a>
+            <a href="https://github.com/ShalalaX/hooda-browser">GitHub</a>
         </div>
     </div>
     <img class="shannon" src="qrc:/hooda/brand/icon-square-512.png" alt="" />

@@ -106,5 +106,9 @@ jobs:
             $tag = "${{ github.ref_name }}"
           }
           if ($tag) {
+            gh release view $tag 2>$null
+            if ($LASTEXITCODE -ne 0) {
+              gh release create $tag --title "Hooda $tag" --generate-notes
+            }
             gh release upload $tag packaging/windows/Hooda-0.3.0-win64-setup.exe --clobber
           }
