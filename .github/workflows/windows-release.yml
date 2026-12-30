@@ -1,0 +1,103 @@
+name: Build Windows x64 Installer (.exe)
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "GitHub Release tag to attach NeoNexus-0.2.0-win64-setup.exe to (leave empty to skip upload)"
+        required: false
+        default: "v0.2.0-alpha"
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+
+    steps:
+      - name: Checkout Neo Nexus
+        uses: actions/checkout@v4
+
+      - name: Setup MSYS2 UCRT64 toolchain & Qt 6
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            perl
+            gperf
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-qt6-base
+            mingw-w64-ucrt-x86_64-qt6-5compat
+            mingw-w64-ucrt-x86_64-libpng
+            mingw-w64-ucrt-x86_64-libjpeg-turbo
+            mingw-w64-ucrt-x86_64-giflib
+            mingw-w64-ucrt-x86_64-zlib
+            mingw-w64-ucrt-x86_64-openssl
+            mingw-w64-ucrt-x86_64-nsis
+
+      - name: Configure & Build Neo Nexus (Windows x64)
+        run: |
+          cmake -B build-win -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH=/ucrt64
+          cmake --build build-win --target neo-nexus -j$(nproc)
+
+      - name: Stage Windows Bundle & Deploy Qt 6 DLLs
+        run: |
+          rm -rf packaging/windows/dist
+          mkdir -p packaging/windows/dist
+          cp build-win/app/NeoNexus.exe packaging/windows/dist/
+
+          windeployqt-qt6 --release --no-translations --no-opengl-sw \
+            packaging/windows/dist/NeoNexus.exe
+
+          # Bundle all transitive UCRT64 runtime DLLs so the .exe runs on any clean Windows PC
+          ldd packaging/windows/dist/NeoNexus.exe | awk '/\/ucrt64\/bin\// { print $3 }' | while read -r dll; do
+            cp -n "$dll" packaging/windows/dist/ || true
+          done
+          # Also check Qt plugins for extra UCRT64 DLLs
+          find packaging/windows/dist -name "*.dll" -print0 | xargs -0 -r ldd 2>/dev/null \
+            | awk '/\/ucrt64\/bin\// { print $3 }' | sort -u | while read -r dll; do
+            cp -n "$dll" packaging/windows/dist/ || true
+          done
+
+          ls -lh packaging/windows/dist/NeoNexus.exe
+
+      - name: Run Headless Self-Test on Windows
+        run: |
+          QT_QPA_PLATFORM=offscreen ./packaging/windows/dist/NeoNexus.exe --self-test
+
+      - name: Build NSIS Windows Installer (.exe)
+        run: |
+          cd packaging/windows
+          makensis installer.nsi
+          ls -lh NeoNexus-0.2.0-win64-setup.exe
+
+      - name: Upload Installer Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: NeoNexus-0.2.0-win64-setup
+          path: packaging/windows/NeoNexus-0.2.0-win64-setup.exe
+
+      - name: Attach .exe Installer to GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ github.event.inputs.release_tag }}"
+          if (-not $tag -and "${{ github.ref_type }}" -eq "tag") {
+            $tag = "${{ github.ref_name }}"
+          }
+          if ($tag) {
+            gh release upload $tag packaging/windows/NeoNexus-0.2.0-win64-setup.exe --clobber
+          }

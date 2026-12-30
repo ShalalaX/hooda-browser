@@ -21,6 +21,8 @@ target_compile_definitions(neonexus_quickjs
     PRIVATE
         _GNU_SOURCE
         QUICKJS_NG_BUILD
+        $<$<BOOL:${WIN32}>:WIN32_LEAN_AND_MEAN>
+        $<$<BOOL:${WIN32}>:_WIN32_WINNT=0x0601>
 )
 
 target_compile_options(neonexus_quickjs
@@ -39,9 +41,16 @@ target_include_directories(neonexus_quickjs
 )
 
 find_package(Threads REQUIRED)
-target_link_libraries(neonexus_quickjs
-    PUBLIC
-        m
-        ${CMAKE_DL_LIBS}
-        Threads::Threads
-)
+if(WIN32)
+    target_link_libraries(neonexus_quickjs
+        PUBLIC
+            Threads::Threads
+    )
+else()
+    target_link_libraries(neonexus_quickjs
+        PUBLIC
+            m
+            ${CMAKE_DL_LIBS}
+            Threads::Threads
+    )
+endif()
