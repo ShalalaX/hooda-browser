@@ -435,6 +435,9 @@ void HTMLTokenizer::scriptHandler()
     QString currentScriptSrc = scriptSrc;
     scriptSrc.clear();
 
+    HTMLScriptElementImpl *scriptElem = parser->currentScriptElement();
+    const bool isAsyncScript = (scriptElem && scriptElem->isAsync());
+
     processListing(TokenizerString(rawContent, rawContentSize));
     QString exScript(buffer, dest - buffer);
 
@@ -453,7 +456,13 @@ void HTMLTokenizer::scriptHandler()
         // forget what we just got, load from src url instead
         if (!currentScriptSrc.isEmpty() && javascript) {
             const QString completeScriptUrl = parser->doc()->completeURL(currentScriptSrc);
-            cs = parser->doc()->docLoader()->requestScript(completeScriptUrl, scriptSrcCharset);
+            if (isAsyncScript && scriptElem) {
+                // HTML5 <script async>: fetch and execute asynchronously without stalling HTML parsing
+                scriptElem->loadFromUrl(DOMString(completeScriptUrl));
+                effectiveScript = false;
+            } else {
+                cs = parser->doc()->docLoader()->requestScript(completeScriptUrl, scriptSrcCharset);
+            }
         }
 
         if (cs) {

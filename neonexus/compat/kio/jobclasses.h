@@ -7,12 +7,28 @@
 #include <QByteArray>
 #include <QDateTime>
 #include <QPointer>
+#include <QStringList>
 #include <QUrl>
 
 class QNetworkAccessManager;
 class QNetworkReply;
 
 namespace KIO {
+
+struct SslHostInfo {
+    bool valid = false;
+    QString host;
+    QString protocol;
+    QString cipher;
+    QString subjectCN;
+    QString subjectOrg;
+    QString issuerCN;
+    QString issuerOrg;
+    QDateTime effectiveDate;
+    QDateTime expiryDate;
+    QString sha256Fingerprint;
+    QStringList sanDomains;
+};
 
 class JobUiDelegate : public KJobUiDelegate {
     Q_OBJECT
@@ -90,6 +106,7 @@ public:
     bool resume() override;
 
     static QNetworkAccessManager *networkManager();
+    static SslHostInfo sslInfoForHost(const QString &host);
 
 Q_SIGNALS:
     void data(KIO::Job *job, const QByteArray &data);

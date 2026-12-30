@@ -2,23 +2,39 @@
 #include "Settings.h"
 
 #include <ExtensionManager.h>
+#include <kio/jobclasses.h>
 
+#include <QApplication>
 #include <QCheckBox>
 #include <QComboBox>
+#include <QDesktopServices>
+#include <QDir>
+#include <QFile>
 #include <QFileDialog>
 #include <QFormLayout>
 #include <QFrame>
 #include <QHBoxLayout>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
+#include <QNetworkAccessManager>
+#include <QNetworkReply>
+#include <QNetworkRequest>
 #include <QPixmap>
+#include <QProcess>
+#include <QProgressBar>
 #include <QPushButton>
 #include <QScrollArea>
 #include <QSlider>
 #include <QStackedWidget>
+#include <QStandardPaths>
 #include <QTimer>
+#include <QUrl>
 #include <QVBoxLayout>
+#include <QVersionNumber>
 
 namespace NeoNexus {
 
@@ -88,6 +104,7 @@ SettingsPage::SettingsPage(QWidget *parent) : QWidget(parent) {
     m_sidebar->addItem(QStringLiteral("Privacy and data"));
     m_sidebar->addItem(QStringLiteral("Bookmarks"));
     m_sidebar->addItem(QStringLiteral("Extensions"));
+    m_sidebar->addItem(QStringLiteral("Developer"));
     m_sidebar->addItem(QStringLiteral("About Hooda"));
     m_sidebar->setCurrentRow(0);
     sideLay->addWidget(m_sidebar, 1);
@@ -109,6 +126,7 @@ SettingsPage::SettingsPage(QWidget *parent) : QWidget(parent) {
     m_stack->addWidget(wrapScrollable(buildPrivacySection(), m_stack));
     m_stack->addWidget(wrapScrollable(buildBookmarksSection(), m_stack));
     m_stack->addWidget(wrapScrollable(buildExtensionsSection(), m_stack));
+    m_stack->addWidget(wrapScrollable(buildDeveloperSection(), m_stack));
     m_stack->addWidget(wrapScrollable(buildAboutSection(), m_stack));
     rootLay->addWidget(m_stack, 1);
 
@@ -620,6 +638,56 @@ void SettingsPage::refreshExtensionsList() {
     }
 }
 
+QWidget *SettingsPage::buildDeveloperSection() {
+    auto *w = new QWidget();
+    auto *lay = new QVBoxLayout(w);
+    lay->setContentsMargins(32, 28, 32, 28);
+    lay->setSpacing(18);
+
+    auto *title = new QLabel(QStringLiteral("Developer"), w);
+    title->setObjectName(QStringLiteral("SectionHeading"));
+    lay->addWidget(title);
+
+    auto *toolsCard = makeCard(
+        w, QStringLiteral("Developer tools"),
+        QStringLiteral("Open the JavaScript console REPL and page source inspector at the bottom of the browser window (Ctrl+Alt+I)."));
+    auto *openDtBtn = new QPushButton(QStringLiteral("Toggle developer tools drawer"), toolsCard);
+    qobject_cast<QVBoxLayout *>(toolsCard->layout())->addWidget(openDtBtn, 0, Qt::AlignLeft);
+    connect(openDtBtn, &QPushButton::clicked, this, [this]() {
+        Q_EMIT toggleDevToolsRequested();
+    });
+    lay->addWidget(toolsCard);
+
+    auto *diagCard = makeCard(
+        w, QStringLiteral("Diagnostics and logging"),
+        QStringLiteral("Enable verbose runtime logging for debugging websites and extensions."));
+    auto *jsLogCheck = new QCheckBox(QStringLiteral("Log JavaScript console output to terminal (NEONEXUS_DEBUG_JS)"), diagCard);
+    jsLogCheck->setChecked(qEnvironmentVariableIsSet("NEONEXUS_DEBUG_JS"));
+    connect(jsLogCheck, &QCheckBox::toggled, this, [](bool on) {
+        if (on) qputenv("NEONEXUS_DEBUG_JS", "1");
+        else qunsetenv("NEONEXUS_DEBUG_JS");
+    });
+    auto *netLogCheck = new QCheckBox(QStringLiteral("Log HTTP network status codes to terminal (NEONEXUS_DEBUG_NET)"), diagCard);
+    netLogCheck->setChecked(qEnvironmentVariableIsSet("NEONEXUS_DEBUG_NET"));
+    connect(netLogCheck, &QCheckBox::toggled, this, [](bool on) {
+        if (on) qputenv("NEONEXUS_DEBUG_NET", "1");
+        else qunsetenv("NEONEXUS_DEBUG_NET");
+    });
+    qobject_cast<QVBoxLayout *>(diagCard->layout())->addWidget(jsLogCheck);
+    qobject_cast<QVBoxLayout *>(diagCard->layout())->addWidget(netLogCheck);
+
+    auto *infoLbl = new QLabel(
+        QStringLiteral("Engine: KHTML (C++17) · UI: Qt %1 · JS: QuickJS-ng (ES6–ES2024) · Extensions: MV2/MV3")
+            .arg(QString::fromLatin1(qVersion())), diagCard);
+    infoLbl->setObjectName(QStringLiteral("CardSubtitle"));
+    infoLbl->setWordWrap(true);
+    qobject_cast<QVBoxLayout *>(diagCard->layout())->addWidget(infoLbl);
+    lay->addWidget(diagCard);
+
+    lay->addStretch();
+    return w;
+}
+
 // About Hooda — Brand Guidelines Pages 2, 10, & 16:
 // The portrait lives here (not in chrome), grounded on Lilac (#B9A7E8) with teal bandana,
 // rising cleanly from the bottom edge (>= 180 px tall), telling Shannon's story once.
@@ -675,18 +743,183 @@ QWidget *SettingsPage::buildAboutSection() {
     heroLay->addWidget(portrait, 0, Qt::AlignBottom);
     lay->addWidget(heroCard);
 
+    // GitHub Auto-Updater Card (Firefox / Chrome-style check -> download -> restart to update)
+    auto *updateCard = makeCard(
+        w, QStringLiteral("Hooda updates"),
+        QStringLiteral("Check GitHub Releases for new Hooda versions, download the installer, and restart to update."));
+    m_updateStatusLabel = new QLabel(QStringLiteral("Installed version: %1").arg(QApplication::applicationVersion()), updateCard);
+    m_updateStatusLabel->setWordWrap(true);
+    qobject_cast<QVBoxLayout *>(updateCard->layout())->addWidget(m_updateStatusLabel);
+
+    m_updateProgress = new QProgressBar(updateCard);
+    m_updateProgress->setRange(0, 100);
+    m_updateProgress->setVisible(false);
+    qobject_cast<QVBoxLayout *>(updateCard->layout())->addWidget(m_updateProgress);
+
+    auto *updRow = new QHBoxLayout();
+    m_checkUpdateBtn = new QPushButton(QStringLiteral("Check for updates"), updateCard);
+    m_installUpdateBtn = new QPushButton(QStringLiteral("Download update"), updateCard);
+    m_installUpdateBtn->setVisible(false);
+    auto *ghBtn = new QPushButton(QStringLiteral("Open releases on GitHub"), updateCard);
+    ghBtn->setObjectName(QStringLiteral("SecondaryButton"));
+    updRow->addWidget(m_checkUpdateBtn);
+    updRow->addWidget(m_installUpdateBtn);
+    updRow->addWidget(ghBtn);
+    updRow->addStretch();
+    qobject_cast<QVBoxLayout *>(updateCard->layout())->addLayout(updRow);
+    lay->addWidget(updateCard);
+
+    connect(m_checkUpdateBtn, &QPushButton::clicked, this, &SettingsPage::checkForGitHubUpdate);
+    connect(m_installUpdateBtn, &QPushButton::clicked, this, [this]() {
+        if (!m_downloadedInstallerPath.isEmpty()) {
+            launchDownloadedUpdate();
+        } else {
+            downloadGitHubUpdate();
+        }
+    });
+    connect(ghBtn, &QPushButton::clicked, this, [this]() {
+        Q_EMIT openUrlRequested(QStringLiteral("https://github.com/ShalalaX/hooda-browser/releases"));
+    });
+
     auto *techCard = makeCard(
         w, QStringLiteral("Version 0.3.0"),
         QStringLiteral("Independent open-source C++17 browser continuing KHTML on Qt 6 with QuickJS-ng.\n"
                        "Includes native CSS Grid, Flexbox, custom properties, visual rendering, and Chrome/Firefox WebExtensions support."));
-    auto *ghBtn = new QPushButton(QStringLiteral("Open repository on GitHub"), techCard);
-    qobject_cast<QVBoxLayout *>(techCard->layout())->addWidget(ghBtn, 0, Qt::AlignLeft);
-    connect(ghBtn, &QPushButton::clicked, this, [this]() {
-        Q_EMIT openUrlRequested(QStringLiteral("https://github.com/ShalalaX/hooda-browser"));
-    });
     lay->addWidget(techCard);
     lay->addStretch();
     return w;
+}
+
+void SettingsPage::checkForGitHubUpdate() {
+    if (!m_updateStatusLabel) return;
+    m_updateStatusLabel->setText(QStringLiteral("Checking GitHub for updates..."));
+    m_checkUpdateBtn->setEnabled(false);
+    m_installUpdateBtn->setVisible(false);
+    m_downloadedInstallerPath.clear();
+
+    QNetworkRequest req(QUrl(QStringLiteral("https://api.github.com/repos/ShalalaX/hooda-browser/releases/latest")));
+    req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+    req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("Hooda/0.3"));
+    req.setRawHeader("Accept", "application/vnd.github+json");
+
+    QNetworkReply *reply = KIO::TransferJob::networkManager()->get(req);
+    connect(reply, &QNetworkReply::finished, this, [this, reply]() {
+        reply->deleteLater();
+        m_checkUpdateBtn->setEnabled(true);
+        if (reply->error() != QNetworkReply::NoError) {
+            m_updateStatusLabel->setText(QStringLiteral("Could not check for updates: %1").arg(reply->errorString()));
+            return;
+        }
+        const QJsonObject rel = QJsonDocument::fromJson(reply->readAll()).object();
+        const QString tag = rel.value(QStringLiteral("tag_name")).toString().trimmed();
+        if (tag.isEmpty()) {
+            m_updateStatusLabel->setText(QStringLiteral("No published releases found on GitHub."));
+            return;
+        }
+        m_latestTag = tag;
+        m_latestDownloadUrl.clear();
+
+        const QJsonArray assets = rel.value(QStringLiteral("assets")).toArray();
+        for (const QJsonValue &av : assets) {
+            const QJsonObject ao = av.toObject();
+            const QString name = ao.value(QStringLiteral("name")).toString().toLower();
+            const QString dl = ao.value(QStringLiteral("browser_download_url")).toString();
+#if defined(Q_OS_WIN)
+            if (name.endsWith(QLatin1String(".exe"))) {
+                m_latestDownloadUrl = dl;
+                break;
+            }
+#elif defined(Q_OS_MAC)
+            if (name.endsWith(QLatin1String(".dmg"))) {
+                m_latestDownloadUrl = dl;
+                break;
+            }
+#endif
+        }
+
+        QString cleanLatest = tag;
+        if (cleanLatest.startsWith(QLatin1Char('v'), Qt::CaseInsensitive)) cleanLatest.remove(0, 1);
+        const QVersionNumber curVer = QVersionNumber::fromString(QApplication::applicationVersion());
+        const QVersionNumber latVer = QVersionNumber::fromString(cleanLatest);
+
+        if (latVer > curVer) {
+            m_updateStatusLabel->setText(QStringLiteral("Update available: Hooda %1 (installed: %2).")
+                                             .arg(tag, QApplication::applicationVersion()));
+            if (!m_latestDownloadUrl.isEmpty()) {
+                m_installUpdateBtn->setText(QStringLiteral("Download %1").arg(tag));
+                m_installUpdateBtn->setVisible(true);
+            }
+        } else {
+            m_updateStatusLabel->setText(QStringLiteral("Hooda is up to date (version %1, latest on GitHub: %2).")
+                                             .arg(QApplication::applicationVersion(), tag));
+            if (!m_latestDownloadUrl.isEmpty()) {
+                m_installUpdateBtn->setText(QStringLiteral("Reinstall %1").arg(tag));
+                m_installUpdateBtn->setVisible(true);
+            }
+        }
+    });
+}
+
+void SettingsPage::downloadGitHubUpdate() {
+    if (m_latestDownloadUrl.isEmpty()) return;
+    m_installUpdateBtn->setEnabled(false);
+    m_checkUpdateBtn->setEnabled(false);
+    m_updateProgress->setValue(0);
+    m_updateProgress->setVisible(true);
+    m_updateStatusLabel->setText(QStringLiteral("Downloading Hooda %1...").arg(m_latestTag));
+
+    QNetworkRequest req{QUrl(m_latestDownloadUrl)};
+    req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+    req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("Hooda/0.3"));
+
+    QNetworkReply *reply = KIO::TransferJob::networkManager()->get(req);
+    connect(reply, &QNetworkReply::downloadProgress, this, [this](qint64 rec, qint64 tot) {
+        if (tot > 0 && m_updateProgress) {
+            m_updateProgress->setValue(static_cast<int>((rec * 100) / tot));
+        }
+    });
+    connect(reply, &QNetworkReply::finished, this, [this, reply]() {
+        reply->deleteLater();
+        m_checkUpdateBtn->setEnabled(true);
+        m_installUpdateBtn->setEnabled(true);
+        if (reply->error() != QNetworkReply::NoError) {
+            m_updateProgress->setVisible(false);
+            m_updateStatusLabel->setText(QStringLiteral("Download failed: %1").arg(reply->errorString()));
+            return;
+        }
+        const QString tmpDir = QStandardPaths::writableLocation(QStandardPaths::TempLocation) + QStringLiteral("/HoodaUpdate");
+        QDir().mkpath(tmpDir);
+        const QString fname = QUrl(m_latestDownloadUrl).fileName().isEmpty()
+            ? QStringLiteral("Hooda-update.exe")
+            : QUrl(m_latestDownloadUrl).fileName();
+        const QString outPath = tmpDir + QLatin1Char('/') + fname;
+        QFile f(outPath);
+        if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            m_updateStatusLabel->setText(QStringLiteral("Could not save installer to %1.").arg(outPath));
+            return;
+        }
+        f.write(reply->readAll());
+        f.close();
+
+        m_downloadedInstallerPath = outPath;
+        m_updateProgress->setValue(100);
+        m_updateStatusLabel->setText(QStringLiteral("Update ready. Restart when it suits you."));
+        m_installUpdateBtn->setText(QStringLiteral("Restart to update"));
+    });
+}
+
+void SettingsPage::launchDownloadedUpdate() {
+    if (m_downloadedInstallerPath.isEmpty() || !QFile::exists(m_downloadedInstallerPath)) return;
+#if defined(Q_OS_WIN)
+    if (QProcess::startDetached(m_downloadedInstallerPath, {})) {
+        QApplication::quit();
+    } else {
+        QDesktopServices::openUrl(QUrl::fromLocalFile(m_downloadedInstallerPath));
+        QApplication::quit();
+    }
+#else
+    QDesktopServices::openUrl(QUrl::fromLocalFile(m_downloadedInstallerPath));
+#endif
 }
 
 void SettingsPage::refreshBookmarksList() {

@@ -1,14 +1,67 @@
 #include "kio/jobclasses.h"
 #include <ExtensionManager.h>
 
+#include <cstdio>
+#include <QCryptographicHash>
 #include <QFile>
+#include <QHash>
 #include <QMimeDatabase>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QNetworkRequest>
+#include <QSslCertificate>
+#include <QSslCipher>
+#include <QSslConfiguration>
 #include <QTimer>
 
 namespace KIO {
+
+static QHash<QString, SslHostInfo> &sslHostCache() {
+    static QHash<QString, SslHostInfo> s_cache;
+    return s_cache;
+}
+
+static void recordSslFromReply(QNetworkReply *reply) {
+    if (!reply) return;
+    const QUrl u = reply->url();
+    if (u.scheme().compare(QLatin1String("https"), Qt::CaseInsensitive) != 0) return;
+    const QSslConfiguration cfg = reply->sslConfiguration();
+    const QSslCertificate cert = cfg.peerCertificate();
+    if (cert.isNull()) return;
+
+    SslHostInfo info;
+    info.valid = true;
+    info.host = u.host().toLower();
+    const QSslCipher cipher = cfg.sessionCipher();
+    info.protocol = cipher.isNull() ? QStringLiteral("TLS") : cipher.protocolString();
+    info.cipher = cipher.isNull() ? QString() : cipher.name();
+    info.subjectCN = cert.subjectInfo(QSslCertificate::CommonName).join(QStringLiteral(", "));
+    info.subjectOrg = cert.subjectInfo(QSslCertificate::Organization).join(QStringLiteral(", "));
+    info.issuerCN = cert.issuerInfo(QSslCertificate::CommonName).join(QStringLiteral(", "));
+    info.issuerOrg = cert.issuerInfo(QSslCertificate::Organization).join(QStringLiteral(", "));
+    info.effectiveDate = cert.effectiveDate();
+    info.expiryDate = cert.expiryDate();
+
+    const QByteArray digest = cert.digest(QCryptographicHash::Sha256).toHex().toUpper();
+    QString fp;
+    for (int i = 0; i < digest.size(); i += 2) {
+        if (i > 0) fp += QLatin1Char(':');
+        fp += QLatin1String(digest.mid(i, 2));
+    }
+    info.sha256Fingerprint = fp;
+
+    const auto altNames = cert.subjectAlternativeNames();
+    for (auto it = altNames.cbegin(); it != altNames.cend(); ++it) {
+        if (it.key() == QSsl::DnsEntry && info.sanDomains.size() < 8) {
+            info.sanDomains.append(it.value());
+        }
+    }
+    sslHostCache().insert(info.host, info);
+}
+
+SslHostInfo TransferJob::sslInfoForHost(const QString &host) {
+    return sslHostCache().value(host.trimmed().toLower());
+}
 
 QNetworkAccessManager *TransferJob::networkManager() {
     static QNetworkAccessManager *s_nam = nullptr;
@@ -122,6 +175,7 @@ void TransferJob::beginRequest() {
     }
 
     QNetworkRequest req(m_url);
+    req.setTransferTimeout(15000);
     req.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
                      QNetworkRequest::NoLessSafeRedirectPolicy);
     req.setHeader(QNetworkRequest::UserAgentHeader,
@@ -166,6 +220,9 @@ void TransferJob::beginRequest() {
             Q_EMIT redirection(this, url);
         }
     });
+    connect(m_reply, &QNetworkReply::encrypted, this, [this]() {
+        recordSslFromReply(m_reply);
+    });
     connect(m_reply, &QNetworkReply::metaDataChanged, this, &TransferJob::handleMetaDataChanged);
     connect(m_reply, &QNetworkReply::readyRead, this, &TransferJob::handleReadyRead);
     connect(m_reply, &QNetworkReply::finished, this, &TransferJob::handleFinished);
@@ -173,6 +230,7 @@ void TransferJob::beginRequest() {
 
 void TransferJob::handleMetaDataChanged() {
     if (!m_reply) return;
+    recordSslFromReply(m_reply);
 
     const int status = m_reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
     // Ignore intermediate 3xx redirects; wait for final destination response
@@ -185,8 +243,9 @@ void TransferJob::handleMetaDataChanged() {
         m_incomingMetaData.insert(QStringLiteral("responsecode"), QString::number(status));
         m_isErrorPage = (status >= 400);
         if (qEnvironmentVariableIsSet("NEONEXUS_DEBUG_NET")) {
-            qWarning("NET %d %s (%s)", status, qPrintable(m_reply->url().toString()),
-                     qPrintable(m_reply->header(QNetworkRequest::ContentTypeHeader).toString()));
+            std::printf("NET %d %s (%s)\n", status, m_reply->url().toString().toUtf8().constData(),
+                        m_reply->header(QNetworkRequest::ContentTypeHeader).toString().toUtf8().constData());
+            std::fflush(stdout);
         }
     }
 
@@ -250,6 +309,11 @@ void TransferJob::handleFinished() {
     if (m_reply) {
         handleReadyRead();
         if (m_reply->error() != QNetworkReply::NoError && !m_isErrorPage) {
+            if (qEnvironmentVariableIsSet("NEONEXUS_DEBUG_NET")) {
+                std::printf("NET ERR %d %s: %s\n", static_cast<int>(m_reply->error()),
+                            m_url.toString().toUtf8().constData(), m_reply->errorString().toUtf8().constData());
+                std::fflush(stdout);
+            }
             setError(ERR_COULD_NOT_CONNECT);
             setErrorText(m_reply->errorString());
         }

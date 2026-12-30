@@ -1,4 +1,5 @@
 #include "BrowserWindow.h"
+#include "HoodaIcons.h"
 #include "Settings.h"
 #include "SettingsPage.h"
 
@@ -7,6 +8,7 @@
 #include <ecma/kjs_proxy.h>
 #include <khtml_part.h>
 #include <khtmlview.h>
+#include <kio/jobclasses.h>
 #include <dom/html_document.h>
 #include <dom/dom_element.h>
 
@@ -376,11 +378,31 @@ QLineEdit#UrlInput {
     selection-background-color: #D6A469;
     selection-color: #1B1513;
 }
-QLabel#ProtoBadge {
+QPushButton#SecurityBtn {
+    background-color: transparent;
     color: #A89F9A;
+    border: none;
+    border-radius: 8px;
+    padding: 2px 6px;
+    min-width: 24px;
+    min-height: 24px;
     font-size: 12px;
-    padding-left: 8px;
-    padding-right: 4px;
+}
+QPushButton#SecurityBtn:hover {
+    background-color: #2E2521;
+}
+QPushButton#TabCloseBtn {
+    background-color: transparent;
+    border: none;
+    border-radius: 8px;
+    min-width: 18px;
+    min-height: 18px;
+    max-width: 18px;
+    max-height: 18px;
+    padding: 0;
+}
+QPushButton#TabCloseBtn:hover {
+    background-color: rgba(255, 255, 255, 0.16);
 }
 QPushButton#BookmarkStar {
     background-color: transparent;
@@ -685,11 +707,31 @@ QLineEdit#UrlInput {
     selection-background-color: #12A5A1;
     selection-color: #1B1513;
 }
-QLabel#ProtoBadge {
+QPushButton#SecurityBtn {
+    background-color: transparent;
     color: #57534E;
+    border: none;
+    border-radius: 8px;
+    padding: 2px 6px;
+    min-width: 24px;
+    min-height: 24px;
     font-size: 12px;
-    padding-left: 8px;
-    padding-right: 4px;
+}
+QPushButton#SecurityBtn:hover {
+    background-color: #E5DCD0;
+}
+QPushButton#TabCloseBtn {
+    background-color: transparent;
+    border: none;
+    border-radius: 8px;
+    min-width: 18px;
+    min-height: 18px;
+    max-width: 18px;
+    max-height: 18px;
+    padding: 0;
+}
+QPushButton#TabCloseBtn:hover {
+    background-color: rgba(27, 21, 19, 0.14);
 }
 QPushButton#BookmarkStar {
     background-color: transparent;
@@ -960,16 +1002,16 @@ void BrowserWindow::setupUi() {
 
     m_tabBar = new QTabBar(m_tabStrip);
     m_tabBar->setObjectName(QStringLiteral("BrowserTabBar"));
-    m_tabBar->setTabsClosable(true);
+    m_tabBar->setTabsClosable(false); // Custom crisp HiDPI X close button attached per tab
     m_tabBar->setExpanding(false);
     m_tabBar->setElideMode(Qt::ElideRight);
     m_tabBar->setIconSize(QSize(16, 16));
     connect(m_tabBar, &QTabBar::currentChanged, this, &BrowserWindow::onTabChanged);
-    connect(m_tabBar, &QTabBar::tabCloseRequested, this, &BrowserWindow::onTabCloseRequested);
     tabLay->addWidget(m_tabBar);
 
-    m_newTabBtn = new QPushButton(QStringLiteral("+"), m_tabStrip);
+    m_newTabBtn = new QPushButton(m_tabStrip);
     m_newTabBtn->setObjectName(QStringLiteral("NewTabBtn"));
+    m_newTabBtn->setIconSize(QSize(16, 16));
     m_newTabBtn->setToolTip(QStringLiteral("New tab"));
     m_newTabBtn->setCursor(Qt::PointingHandCursor);
     connect(m_newTabBtn, &QPushButton::clicked, this, [this]() {
@@ -980,19 +1022,21 @@ void BrowserWindow::setupUi() {
     tabLay->addWidget(m_newTabBtn);
     tabLay->addStretch();
 
-    // 2. Navigation Bar (Blaze White #FFFFFF with Sand #F4EDE4 omnibox)
+    // 2. Navigation Bar — modern Chrome/Firefox button layout with crisp HiDPI vector icons
     m_navBar = new QWidget(central);
     m_navBar->setObjectName(QStringLiteral("NavBar"));
     auto *navLay = new QHBoxLayout(m_navBar);
-    navLay->setContentsMargins(10, 8, 10, 8);
-    navLay->setSpacing(6);
+    navLay->setContentsMargins(10, 7, 10, 7);
+    navLay->setSpacing(4);
 
-    m_backBtn = new QPushButton(QStringLiteral("←"), m_navBar);
-    m_forwardBtn = new QPushButton(QStringLiteral("→"), m_navBar);
-    m_reloadBtn = new QPushButton(QStringLiteral("↻"), m_navBar);
-    m_homeBtn = new QPushButton(QStringLiteral("⌂"), m_navBar);
+    m_backBtn = new QPushButton(m_navBar);
+    m_forwardBtn = new QPushButton(m_navBar);
+    m_reloadBtn = new QPushButton(m_navBar);
+    m_homeBtn = new QPushButton(m_navBar);
     for (auto *b : { m_backBtn, m_forwardBtn, m_reloadBtn, m_homeBtn }) {
         b->setObjectName(QStringLiteral("NavBtn"));
+        b->setIconSize(QSize(18, 18));
+        b->setFixedSize(32, 30);
         b->setCursor(Qt::PointingHandCursor);
         navLay->addWidget(b);
     }
@@ -1006,16 +1050,20 @@ void BrowserWindow::setupUi() {
     connect(m_reloadBtn, &QPushButton::clicked, this, &BrowserWindow::onReload);
     connect(m_homeBtn, &QPushButton::clicked, this, &BrowserWindow::onHome);
 
-    // Sand rounded omnibox
+    // Sand rounded omnibox with clickable SSL certificate lock button + crisp bookmark star
     auto *omnibox = new QFrame(m_navBar);
     omnibox->setObjectName(QStringLiteral("Omnibox"));
     auto *omniLay = new QHBoxLayout(omnibox);
     omniLay->setContentsMargins(4, 2, 4, 2);
     omniLay->setSpacing(2);
 
-    m_protoBadge = new QLabel(QString(), omnibox);
-    m_protoBadge->setObjectName(QStringLiteral("ProtoBadge"));
-    omniLay->addWidget(m_protoBadge);
+    m_securityBtn = new QPushButton(omnibox);
+    m_securityBtn->setObjectName(QStringLiteral("SecurityBtn"));
+    m_securityBtn->setIconSize(QSize(15, 15));
+    m_securityBtn->setCursor(Qt::PointingHandCursor);
+    m_securityBtn->setToolTip(QStringLiteral("View connection and certificate information"));
+    connect(m_securityBtn, &QPushButton::clicked, this, &BrowserWindow::onShowSslInfo);
+    omniLay->addWidget(m_securityBtn);
 
     m_urlBar = new QLineEdit(omnibox);
     m_urlBar->setObjectName(QStringLiteral("UrlInput"));
@@ -1025,8 +1073,10 @@ void BrowserWindow::setupUi() {
     connect(m_urlBar, &QLineEdit::returnPressed, this, &BrowserWindow::onAddressEntered);
     omniLay->addWidget(m_urlBar, 1);
 
-    m_bookmarkBtn = new QPushButton(QStringLiteral("☆"), omnibox);
+    m_bookmarkBtn = new QPushButton(omnibox);
     m_bookmarkBtn->setObjectName(QStringLiteral("BookmarkStar"));
+    m_bookmarkBtn->setIconSize(QSize(16, 16));
+    m_bookmarkBtn->setFixedSize(28, 24);
     m_bookmarkBtn->setToolTip(QStringLiteral("Bookmark this page"));
     m_bookmarkBtn->setCursor(Qt::PointingHandCursor);
     connect(m_bookmarkBtn, &QPushButton::clicked, this, &BrowserWindow::onToggleBookmark);
@@ -1034,25 +1084,21 @@ void BrowserWindow::setupUi() {
 
     navLay->addWidget(omnibox, 1);
 
+    // Right-side compact icon cluster (Extensions + Browser menu, Chrome/Firefox layout)
     m_extensionsBar = new QWidget(m_navBar);
     auto *extLay = new QHBoxLayout(m_extensionsBar);
-    extLay->setContentsMargins(0, 0, 0, 0);
-    extLay->setSpacing(4);
+    extLay->setContentsMargins(2, 0, 0, 0);
+    extLay->setSpacing(2);
     navLay->addWidget(m_extensionsBar);
 
-    m_devToolsBtn = new QPushButton(QStringLiteral("Developer tools"), m_navBar);
-    m_devToolsBtn->setObjectName(QStringLiteral("ActionBtn"));
-    m_devToolsBtn->setToolTip(QStringLiteral("Toggle developer tools"));
-    m_devToolsBtn->setCursor(Qt::PointingHandCursor);
-    connect(m_devToolsBtn, &QPushButton::clicked, this, &BrowserWindow::onToggleDevTools);
-    navLay->addWidget(m_devToolsBtn);
-
-    m_settingsBtn = new QPushButton(QStringLiteral("Settings"), m_navBar);
-    m_settingsBtn->setObjectName(QStringLiteral("ActionBtn"));
-    m_settingsBtn->setToolTip(QStringLiteral("Open settings"));
-    m_settingsBtn->setCursor(Qt::PointingHandCursor);
-    connect(m_settingsBtn, &QPushButton::clicked, this, &BrowserWindow::onOpenSettings);
-    navLay->addWidget(m_settingsBtn);
+    m_menuBtn = new QPushButton(m_navBar);
+    m_menuBtn->setObjectName(QStringLiteral("NavBtn"));
+    m_menuBtn->setIconSize(QSize(18, 18));
+    m_menuBtn->setFixedSize(32, 30);
+    m_menuBtn->setToolTip(QStringLiteral("Menu (Settings, Extensions, Developer tools)"));
+    m_menuBtn->setCursor(Qt::PointingHandCursor);
+    connect(m_menuBtn, &QPushButton::clicked, this, &BrowserWindow::onShowBrowserMenu);
+    navLay->addWidget(m_menuBtn);
 
     // 3. Bookmarks Bar (hidden in private windows by default)
     m_bookmarksBar = new QWidget(central);
@@ -1176,11 +1222,50 @@ void BrowserWindow::setupMenus() {
 void BrowserWindow::applyTheme() {
     const bool dark = isDarkUiActive();
     setStyleSheet(buildThemeStylesheet(dark, m_privateMode));
+    updateToolbarIcons();
+    rebuildExtensionsBar();
+    for (int i = 0; i < m_tabBar->count(); ++i) {
+        attachTabCloseButton(i);
+    }
     for (const auto &entry : m_entries) {
         if (entry.settingsPage) {
             entry.settingsPage->setDarkTheme(dark);
         }
     }
+}
+
+void BrowserWindow::updateToolbarIcons() {
+    const bool dark = isDarkUiActive();
+    const QColor fg = dark ? QColor(0xFF, 0xFF, 0xFF) : QColor(0x1B, 0x15, 0x13);
+    const QColor tabFg = dark ? QColor(0xE7, 0xE0, 0xDA) : QColor(0x1B, 0x15, 0x13);
+    if (m_backBtn) m_backBtn->setIcon(HoodaIcons::back(fg));
+    if (m_forwardBtn) m_forwardBtn->setIcon(HoodaIcons::forward(fg));
+    if (m_reloadBtn) m_reloadBtn->setIcon(HoodaIcons::reload(fg));
+    if (m_homeBtn) m_homeBtn->setIcon(HoodaIcons::home(fg));
+    if (m_menuBtn) m_menuBtn->setIcon(HoodaIcons::menu(fg));
+    if (m_newTabBtn) m_newTabBtn->setIcon(HoodaIcons::plus(tabFg));
+    updateSecurityAndBookmarkBadges(m_currentDisplayUrl);
+}
+
+void BrowserWindow::attachTabCloseButton(int tabIndex) {
+    if (!m_tabBar || tabIndex < 0 || tabIndex >= m_tabBar->count()) return;
+    const bool dark = isDarkUiActive();
+    const QColor fg = dark ? QColor(0xD6, 0xCF, 0xC9) : QColor(0x1B, 0x15, 0x13);
+    auto *closeBtn = new QPushButton(m_tabBar);
+    closeBtn->setObjectName(QStringLiteral("TabCloseBtn"));
+    closeBtn->setIcon(HoodaIcons::close(fg));
+    closeBtn->setIconSize(QSize(11, 11));
+    closeBtn->setToolTip(QStringLiteral("Close tab"));
+    closeBtn->setCursor(Qt::PointingHandCursor);
+    connect(closeBtn, &QPushButton::clicked, this, [this, closeBtn]() {
+        for (int i = 0; i < m_tabBar->count(); ++i) {
+            if (m_tabBar->tabButton(i, QTabBar::RightSide) == closeBtn) {
+                onTabCloseRequested(i);
+                return;
+            }
+        }
+    });
+    m_tabBar->setTabButton(tabIndex, QTabBar::RightSide, closeBtn);
 }
 
 void BrowserWindow::rebuildBookmarksBar() {
@@ -1254,9 +1339,13 @@ void BrowserWindow::rebuildExtensionsBar() {
         lay->addWidget(btn);
     }
 
-    auto *mgrBtn = new QPushButton(QStringLiteral("Extensions"), m_extensionsBar);
-    mgrBtn->setObjectName(QStringLiteral("ActionBtn"));
-    mgrBtn->setToolTip(QStringLiteral("Manage extensions"));
+    const QColor fg = isDarkUiActive() ? QColor(0xFF, 0xFF, 0xFF) : QColor(0x1B, 0x15, 0x13);
+    auto *mgrBtn = new QPushButton(m_extensionsBar);
+    mgrBtn->setObjectName(QStringLiteral("NavBtn"));
+    mgrBtn->setIcon(HoodaIcons::extensions(fg));
+    mgrBtn->setIconSize(QSize(18, 18));
+    mgrBtn->setFixedSize(32, 30);
+    mgrBtn->setToolTip(QStringLiteral("Extensions"));
     mgrBtn->setCursor(Qt::PointingHandCursor);
     connect(mgrBtn, &QPushButton::clicked, this, [this]() {
         openSettingsTab(6);
@@ -1312,6 +1401,7 @@ void BrowserWindow::openSettingsTab(int sectionIndex) {
     connect(page, &SettingsPage::openUrlRequested, this, [this](const QString &url) {
         createTab(BrowserSettings::instance().resolveAddressInput(url));
     });
+    connect(page, &SettingsPage::toggleDevToolsRequested, this, &BrowserWindow::onToggleDevTools);
 
     TabEntry entry;
     entry.settingsPage = page;
@@ -1322,6 +1412,7 @@ void BrowserWindow::openSettingsTab(int sectionIndex) {
 
     m_tabStack->addWidget(page);
     int idx = m_tabBar->addTab(hoodaAppIcon(m_privateMode), QStringLiteral("Settings"));
+    attachTabCloseButton(idx);
     m_tabBar->setCurrentIndex(idx);
     m_urlBar->setText(QStringLiteral("about:settings"));
     updateSecurityAndBookmarkBadges(QUrl(QStringLiteral("about:settings")));
@@ -1352,6 +1443,7 @@ KHTMLPart *BrowserWindow::createTab(const QUrl &url) {
     const QIcon tabIcon(m_privateMode ? QStringLiteral(":/hooda/brand/icon-private-512.png")
                                       : QStringLiteral(":/hooda/brand/icon-16.png"));
     int idx = m_tabBar->addTab(tabIcon, m_privateMode ? QStringLiteral("Private tab") : QStringLiteral("New tab"));
+    attachTabCloseButton(idx);
     m_tabBar->setCurrentIndex(idx);
 
     connect(part, &KParts::Part::setWindowCaption, this, [this, part](const QString &caption) {
@@ -1705,28 +1797,166 @@ void BrowserWindow::updateUrlPlaceholder() {
 // Brand Guidelines Page 12: "Brand colours never signal security. Warnings, certificate errors
 // and permission prompts use standard red, amber and neutral, always with an icon and words."
 void BrowserWindow::updateSecurityAndBookmarkBadges(const QUrl &url) {
-    if (m_protoBadge) {
+    m_currentDisplayUrl = url;
+    const bool dark = isDarkUiActive();
+    const QColor neutralColor = dark ? QColor(0xD6, 0xCF, 0xC9) : QColor(0x57, 0x53, 0x4E);
+
+    if (m_securityBtn) {
         const QString scheme = url.scheme().toLower();
         if (scheme == QLatin1String("https")) {
-            m_protoBadge->setText(QStringLiteral("🔒"));
-            m_protoBadge->setToolTip(QStringLiteral("Connection is secure (HTTPS)"));
-            m_protoBadge->setStyleSheet(QStringLiteral("color: #57534E;"));
+            m_securityBtn->setIcon(HoodaIcons::lock(neutralColor));
+            m_securityBtn->setText(QString());
+            m_securityBtn->setToolTip(QStringLiteral("Connection is secure — click to view SSL certificate"));
+            m_securityBtn->setStyleSheet(QString());
         } else if (scheme == QLatin1String("http")) {
-            m_protoBadge->setText(QStringLiteral("⚠ Not secure"));
-            m_protoBadge->setToolTip(QStringLiteral("Connection is not encrypted (HTTP)"));
-            m_protoBadge->setStyleSheet(QStringLiteral("color: #B45309; font-weight: 600;"));
+            const QColor amber(0xB4, 0x53, 0x09);
+            m_securityBtn->setIcon(HoodaIcons::warning(amber));
+            m_securityBtn->setText(QStringLiteral("Not secure"));
+            m_securityBtn->setToolTip(QStringLiteral("Connection is not encrypted (HTTP) — click for details"));
+            m_securityBtn->setStyleSheet(QStringLiteral("color: #B45309; font-weight: 600;"));
         } else {
-            m_protoBadge->setText(QString());
-            m_protoBadge->setToolTip(QString());
-            m_protoBadge->setStyleSheet(QString());
+            m_securityBtn->setIcon(HoodaIcons::info(neutralColor));
+            m_securityBtn->setText(QString());
+            m_securityBtn->setToolTip(QStringLiteral("Hooda page — click for details"));
+            m_securityBtn->setStyleSheet(QString());
         }
     }
     if (m_bookmarkBtn) {
         const bool canBookmark = !url.isEmpty() && url.scheme() != QLatin1String("about");
         m_bookmarkBtn->setEnabled(canBookmark);
         const bool marked = canBookmark && BrowserSettings::instance().isBookmarked(url.toString());
-        m_bookmarkBtn->setText(marked ? QStringLiteral("★") : QStringLiteral("☆"));
+        const QColor starColor = marked
+            ? (dark ? QColor(0xD6, 0xA4, 0x69) : QColor(0x1B, 0x15, 0x13))
+            : neutralColor;
+        m_bookmarkBtn->setIcon(HoodaIcons::star(starColor, marked));
         m_bookmarkBtn->setToolTip(marked ? QStringLiteral("Remove bookmark") : QStringLiteral("Bookmark this page"));
+    }
+}
+
+void BrowserWindow::onShowSslInfo() {
+    const QUrl url = m_currentDisplayUrl;
+    const QString scheme = url.scheme().toLower();
+    const bool dark = isDarkUiActive();
+
+    auto *dlg = new QDialog(this, Qt::Popup | Qt::FramelessWindowHint);
+    dlg->setAttribute(Qt::WA_DeleteOnClose);
+    dlg->setFixedWidth(360);
+    dlg->setStyleSheet(dark
+        ? QStringLiteral("QDialog{background:#241D1A;color:#FFFFFF;border:1px solid #3A302B;border-radius:12px;}"
+                         "QLabel{color:#FFFFFF;background:transparent;}"
+                         "QLabel#Muted{color:#B5ACA6;font-size:12px;}"
+                         "QPushButton{background:#382E29;color:#FFFFFF;border:none;border-radius:8px;padding:7px 12px;font-weight:600;}"
+                         "QPushButton:hover{background:#4A3D37;}")
+        : QStringLiteral("QDialog{background:#FFFFFF;color:#1B1513;border:1px solid #D6CCC0;border-radius:12px;}"
+                         "QLabel{color:#1B1513;background:transparent;}"
+                         "QLabel#Muted{color:#57534E;font-size:12px;}"
+                         "QPushButton{background:#F4EDE4;color:#1B1513;border:1px solid #D6CCC0;border-radius:8px;padding:7px 12px;font-weight:600;}"
+                         "QPushButton:hover{background:#E7DDD0;}"));
+
+    auto *lay = new QVBoxLayout(dlg);
+    lay->setContentsMargins(18, 16, 18, 16);
+    lay->setSpacing(10);
+
+    auto *title = new QLabel(dlg);
+    title->setStyleSheet(QStringLiteral("font-size:15px;font-weight:600;"));
+    auto *sub = new QLabel(dlg);
+    sub->setObjectName(QStringLiteral("Muted"));
+    sub->setWordWrap(true);
+
+    if (scheme == QLatin1String("https")) {
+        title->setText(QStringLiteral("Connection is secure"));
+        sub->setText(QStringLiteral("Your connection to %1 is encrypted with TLS.").arg(url.host()));
+    } else if (scheme == QLatin1String("http")) {
+        title->setText(QStringLiteral("Connection is not secure"));
+        title->setStyleSheet(QStringLiteral("font-size:15px;font-weight:600;color:#B45309;"));
+        sub->setText(QStringLiteral("%1 is using unencrypted HTTP. Avoid entering passwords or sensitive data.").arg(url.host()));
+    } else {
+        title->setText(QStringLiteral("Hooda internal page"));
+        sub->setText(url.isEmpty() ? QStringLiteral("Built-in Hooda page.") : url.toDisplayString());
+    }
+    lay->addWidget(title);
+    lay->addWidget(sub);
+
+    if (scheme == QLatin1String("https")) {
+        const KIO::SslHostInfo ssl = KIO::TransferJob::sslInfoForHost(url.host());
+        auto *certBox = new QFrame(dlg);
+        certBox->setStyleSheet(dark
+            ? QStringLiteral("QFrame{background:#1B1513;border:1px solid #382E29;border-radius:8px;}")
+            : QStringLiteral("QFrame{background:#F4EDE4;border:1px solid #E5DCD0;border-radius:8px;}"));
+        auto *cl = new QVBoxLayout(certBox);
+        cl->setContentsMargins(12, 10, 12, 10);
+        cl->setSpacing(5);
+
+        auto addRow = [&](const QString &k, const QString &v) {
+            if (v.isEmpty()) return;
+            auto *lbl = new QLabel(QStringLiteral("<b>%1:</b> %2").arg(k.toHtmlEscaped(), v.toHtmlEscaped()), certBox);
+            lbl->setWordWrap(true);
+            lbl->setTextInteractionFlags(Qt::TextSelectableByMouse);
+            lbl->setStyleSheet(QStringLiteral("font-size:12px;"));
+            cl->addWidget(lbl);
+        };
+
+        if (ssl.valid) {
+            addRow(QStringLiteral("Protocol"), ssl.cipher.isEmpty() ? ssl.protocol : QStringLiteral("%1 · %2").arg(ssl.protocol, ssl.cipher));
+            addRow(QStringLiteral("Issued to"), ssl.subjectOrg.isEmpty() ? ssl.subjectCN : QStringLiteral("%1 (%2)").arg(ssl.subjectCN, ssl.subjectOrg));
+            addRow(QStringLiteral("Issued by"), ssl.issuerOrg.isEmpty() ? ssl.issuerCN : QStringLiteral("%1 (%2)").arg(ssl.issuerCN, ssl.issuerOrg));
+            if (ssl.effectiveDate.isValid() && ssl.expiryDate.isValid()) {
+                addRow(QStringLiteral("Valid"), QStringLiteral("%1 — %2")
+                    .arg(ssl.effectiveDate.toLocalTime().toString(QStringLiteral("yyyy-MM-dd")),
+                         ssl.expiryDate.toLocalTime().toString(QStringLiteral("yyyy-MM-dd"))));
+            }
+            addRow(QStringLiteral("SHA-256"), ssl.sha256Fingerprint);
+        } else {
+            auto *pending = new QLabel(QStringLiteral("Certificate details will appear once the TLS handshake completes."), certBox);
+            pending->setWordWrap(true);
+            pending->setObjectName(QStringLiteral("Muted"));
+            cl->addWidget(pending);
+        }
+        lay->addWidget(certBox);
+    }
+
+    auto *clearBtn = new QPushButton(QStringLiteral("Clear session cookies"), dlg);
+    connect(clearBtn, &QPushButton::clicked, this, [this, dlg]() {
+        BrowserSettings::instance().clearCookies();
+        statusBar()->showMessage(QStringLiteral("Session cookies cleared."), 3000);
+        dlg->close();
+    });
+    lay->addWidget(clearBtn, 0, Qt::AlignLeft);
+
+    if (m_securityBtn) {
+        QPoint pos = m_securityBtn->mapToGlobal(QPoint(0, m_securityBtn->height() + 6));
+        dlg->move(pos);
+    }
+    dlg->show();
+}
+
+void BrowserWindow::onShowBrowserMenu() {
+    auto *menu = new QMenu(this);
+    menu->setAttribute(Qt::WA_DeleteOnClose);
+
+    menu->addAction(QStringLiteral("New tab"), this, [this]() {
+        createTab(m_privateMode ? QUrl(QStringLiteral("about:private"))
+                                : BrowserSettings::instance().resolvedNewTabUrl());
+    });
+    menu->addAction(QStringLiteral("New private window"), this, []() {
+        auto *pw = new BrowserWindow(QUrl(QStringLiteral("about:private")), true);
+        pw->setAttribute(Qt::WA_DeleteOnClose);
+        pw->show();
+    });
+    menu->addSeparator();
+    menu->addAction(QStringLiteral("Bookmarks"), this, [this]() { openSettingsTab(5); });
+    menu->addAction(QStringLiteral("Extensions"), this, [this]() { openSettingsTab(6); });
+    menu->addAction(QStringLiteral("Developer tools"), this, &BrowserWindow::onToggleDevTools);
+    menu->addAction(QStringLiteral("Developer settings"), this, [this]() { openSettingsTab(7); });
+    menu->addSeparator();
+    menu->addAction(QStringLiteral("Settings"), this, [this]() { openSettingsTab(0); });
+    menu->addAction(QStringLiteral("About Hooda and updates"), this, [this]() { openSettingsTab(8); });
+
+    if (m_menuBtn) {
+        const QPoint pos = m_menuBtn->mapToGlobal(QPoint(m_menuBtn->width() - menu->sizeHint().width(), m_menuBtn->height() + 4));
+        menu->popup(pos);
+    } else {
+        menu->popup(QCursor::pos());
     }
 }
 

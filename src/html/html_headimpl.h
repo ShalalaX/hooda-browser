@@ -193,6 +193,10 @@ public:
 
     bool defer() const;
     void setDefer(bool);
+    bool isAsync()
+    {
+        return !getAttribute(DOMString("async")).isNull();
+    }
 
     DOMString src() const;
     void setSrc(const DOMString &);
@@ -200,8 +204,9 @@ public:
     DOMString type() const;
     void setType(const DOMString &);
 
-private:
     void loadFromUrl(const DOMString &url);
+
+private:
     khtml::CachedScript *m_cachedScript;
     bool m_createdByParser;
     bool m_evaluated;

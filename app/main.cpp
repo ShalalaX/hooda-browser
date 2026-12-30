@@ -682,8 +682,8 @@ body { margin: 0; padding: 0; background: #ffffff; }
         std::printf("PASS: Hooda WebExtensions Engine, <iframe> safety, and DOMContentLoaded/currentScript/defaultView JS lifecycle\n");
     }
 
-    // 8. Verify about:settings tab opens cleanly (including About Hooda portrait & Extensions section)
-    win.openSettingsTab(7);
+    // 8. Verify about:settings tab opens cleanly (including Developer, Extensions, About Hooda & Updater)
+    win.openSettingsTab(8);
     app.processEvents();
     std::printf("PASS: Modern in-tab Settings page (about:settings + About Hooda + Extensions) initialized cleanly\n");
 

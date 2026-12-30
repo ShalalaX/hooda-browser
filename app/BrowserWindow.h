@@ -48,6 +48,8 @@ private Q_SLOTS:
     void onToggleDevTools();
     void onOpenSettings();
     void onToggleBookmark();
+    void onShowSslInfo();
+    void onShowBrowserMenu();
     void onConsoleCommand();
     void applySettingsToTabs();
     void rebuildBookmarksBar();
@@ -74,10 +76,13 @@ private:
     void updateSourceInspector();
     void updateUrlPlaceholder();
     void updateSecurityAndBookmarkBadges(const QUrl &url);
+    void updateToolbarIcons();
+    void attachTabCloseButton(int tabIndex);
     void appendConsoleLine(const QString &level, const QString &text);
     void openExtensionPopup(const QString &extId, QWidget *anchor);
 
     bool m_privateMode = false;
+    QUrl m_currentDisplayUrl;
 
     QWidget *m_tabStrip = nullptr;
     QTabBar *m_tabBar = nullptr;
@@ -91,11 +96,10 @@ private:
     QPushButton *m_forwardBtn = nullptr;
     QPushButton *m_reloadBtn = nullptr;
     QPushButton *m_homeBtn = nullptr;
-    QLabel *m_protoBadge = nullptr;
+    QPushButton *m_securityBtn = nullptr;
     QLineEdit *m_urlBar = nullptr;
     QPushButton *m_bookmarkBtn = nullptr;
-    QPushButton *m_devToolsBtn = nullptr;
-    QPushButton *m_settingsBtn = nullptr;
+    QPushButton *m_menuBtn = nullptr;
 
     QProgressBar *m_progress = nullptr;
     QDockWidget *m_devToolsDock = nullptr;

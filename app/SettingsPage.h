@@ -8,6 +8,8 @@ class QComboBox;
 class QLabel;
 class QLineEdit;
 class QListWidget;
+class QProgressBar;
+class QPushButton;
 class QSlider;
 class QStackedWidget;
 
@@ -25,6 +27,7 @@ public:
 
 Q_SIGNALS:
     void openUrlRequested(const QString &url);
+    void toggleDevToolsRequested();
 
 private:
     QWidget *buildAppearanceSection();
@@ -34,7 +37,12 @@ private:
     QWidget *buildPrivacySection();
     QWidget *buildBookmarksSection();
     QWidget *buildExtensionsSection();
+    QWidget *buildDeveloperSection();
     QWidget *buildAboutSection();
+
+    void checkForGitHubUpdate();
+    void downloadGitHubUpdate();
+    void launchDownloadedUpdate();
 
     void syncFromSettings();
     void saveAndNotify();
@@ -81,6 +89,15 @@ private:
     QLineEdit *m_extUrlInput = nullptr;
     QListWidget *m_extensionsList = nullptr;
     QLabel *m_extensionsStatus = nullptr;
+
+    // About / GitHub Auto-Updater
+    QLabel *m_updateStatusLabel = nullptr;
+    QPushButton *m_checkUpdateBtn = nullptr;
+    QPushButton *m_installUpdateBtn = nullptr;
+    QProgressBar *m_updateProgress = nullptr;
+    QString m_latestTag;
+    QString m_latestDownloadUrl;
+    QString m_downloadedInstallerPath;
 };
 
 } // namespace NeoNexus
