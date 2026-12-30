@@ -172,6 +172,7 @@ add_library(neonexus_kjs STATIC ${NEONEXUS_KJS_SRCS})
 target_compile_definitions(neonexus_kjs
     PUBLIC
         BUILDING_KDE__=1
+        $<$<BOOL:${WIN32}>:KJS_EXPORT=>
     PRIVATE
         MAKE_KJS_LIB=1
 )
@@ -192,6 +193,12 @@ target_compile_options(neonexus_kjs PRIVATE
 )
 if(UNIX)
     target_link_libraries(neonexus_kjs PRIVATE m Threads::Threads)
+elseif(WIN32)
+    find_library(SYSTRE_LIBRARY NAMES systre tre gnurx regex)
+    if(SYSTRE_LIBRARY)
+        target_link_libraries(neonexus_kjs PUBLIC "${SYSTRE_LIBRARY}")
+    endif()
+    target_link_libraries(neonexus_kjs PRIVATE Threads::Threads)
 endif()
 
 # Standalone JS REPL / test runner
