@@ -34,6 +34,60 @@ TransferJob::~TransferJob() {
 }
 
 void TransferJob::beginRequest() {
+    if (m_url.scheme() == QLatin1String("qrc")) {
+        const QString resPath = QStringLiteral(":") + m_url.path();
+        QFile f(resPath);
+        if (!f.open(QIODevice::ReadOnly)) {
+            setError(ERR_CANNOT_OPEN_FOR_READING);
+            setErrorText(QStringLiteral("Could not open resource: %1").arg(resPath));
+            emitResult();
+            return;
+        }
+        QMimeDatabase db;
+        m_mimetype = db.mimeTypeForFile(resPath, QMimeDatabase::MatchExtension).name();
+        if (m_mimetype.isEmpty()) m_mimetype = QStringLiteral("application/octet-stream");
+        m_incomingMetaData.insert(QStringLiteral("content-type"), m_mimetype);
+        m_mimetypeEmitted = true;
+        Q_EMIT mimetype(this, m_mimetype);
+
+        const QByteArray bytes = f.readAll();
+        setTotalAmount(Bytes, bytes.size());
+        setProcessedAmount(Bytes, bytes.size());
+        if (!bytes.isEmpty()) {
+            Q_EMIT data(this, bytes);
+        }
+        emitResult();
+        return;
+    }
+
+    if (m_url.scheme() == QLatin1String("data")) {
+        const QString raw = m_url.toString(QUrl::FullyEncoded);
+        const int comma = raw.indexOf(QLatin1Char(','));
+        if (comma > 5) {
+            const QString meta = raw.mid(5, comma - 5);
+            const bool isBase64 = meta.endsWith(QLatin1String(";base64"), Qt::CaseInsensitive);
+            QString mime = isBase64 ? meta.left(meta.length() - 7) : meta;
+            const int semi = mime.indexOf(QLatin1Char(';'));
+            if (semi >= 0) mime = mime.left(semi);
+            if (mime.isEmpty()) mime = QStringLiteral("text/plain");
+
+            const QByteArray payload = raw.mid(comma + 1).toLatin1();
+            const QByteArray bytes = isBase64 ? QByteArray::fromBase64(payload) : QByteArray::fromPercentEncoding(payload);
+
+            m_mimetype = mime;
+            m_incomingMetaData.insert(QStringLiteral("content-type"), m_mimetype);
+            m_mimetypeEmitted = true;
+            Q_EMIT mimetype(this, m_mimetype);
+            setTotalAmount(Bytes, bytes.size());
+            setProcessedAmount(Bytes, bytes.size());
+            if (!bytes.isEmpty()) {
+                Q_EMIT data(this, bytes);
+            }
+            emitResult();
+            return;
+        }
+    }
+
     if (m_url.isLocalFile()) {
         QFile f(m_url.toLocalFile());
         if (!f.open(QIODevice::ReadOnly)) {

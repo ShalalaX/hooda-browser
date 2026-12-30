@@ -104,7 +104,7 @@ private:
     explicit BrowserSettings(QObject *parent = nullptr);
     void syncEngineGlobals();
 
-    ThemeMode m_themeMode = ThemeMode::Dark;
+    ThemeMode m_themeMode = ThemeMode::Light;
     bool m_showBookmarksBar = true;
     PageMode m_homePageMode = PageMode::Welcome;
     QString m_homePageCustomUrl = QStringLiteral("https://example.com");

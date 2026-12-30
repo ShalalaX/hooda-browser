@@ -21,6 +21,7 @@ public:
     void refreshBookmarksList();
     void refreshExtensionsList();
     void selectSection(int index);
+    void setDarkTheme(bool dark);
 
 Q_SIGNALS:
     void openUrlRequested(const QString &url);
@@ -41,6 +42,7 @@ private:
 
     bool m_loading = false;
 
+    QLabel *m_brandWordmark = nullptr;
     QListWidget *m_sidebar = nullptr;
     QStackedWidget *m_stack = nullptr;
     QLabel *m_savedToast = nullptr;

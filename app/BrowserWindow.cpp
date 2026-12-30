@@ -30,6 +30,7 @@
 #include <QPlainTextEdit>
 #include <QProgressBar>
 #include <QPushButton>
+#include <QStackedWidget>
 #include <QStatusBar>
 #include <QStyleHints>
 #include <QTabBar>
@@ -38,244 +39,299 @@
 
 namespace NeoNexus {
 
-static QString welcomeHtml() {
+QIcon BrowserWindow::hoodaAppIcon(bool privateMode) {
+    QIcon icon;
+    if (privateMode) {
+        icon.addFile(QStringLiteral(":/hooda/brand/icon-private-512.png"));
+        return icon;
+    }
+    icon.addFile(QStringLiteral(":/hooda/brand/icon-16.png"), QSize(16, 16));
+    icon.addFile(QStringLiteral(":/hooda/brand/icon-24.png"), QSize(24, 24));
+    icon.addFile(QStringLiteral(":/hooda/brand/icon-32.png"), QSize(32, 32));
+    icon.addFile(QStringLiteral(":/hooda/brand/icon-48.png"), QSize(48, 48));
+    icon.addFile(QStringLiteral(":/hooda/brand/icon-128.png"), QSize(128, 128));
+    icon.addFile(QStringLiteral(":/hooda/brand/icon-256.png"), QSize(256, 256));
+    return icon;
+}
+
+// New Tab Page — faithful to Hooda Brand Guidelines v2.0 (Page 14):
+// Bandana teal (#12A5A1) ground, drawn hooda wordmark (white tips), white search box,
+// Shannon's silhouette rising cleanly from the bottom-right edge, Mask (#1B1513) text on teal.
+static QString newTabHtml() {
     auto &cfg = BrowserSettings::instance();
-    const QString engineBadge = (cfg.jsEngine() == BrowserSettings::JsEngine::NexusJS)
-        ? QStringLiteral("NEXUSJS · ES2023+")
-        : QStringLiteral("LEGACY KJS · ES5");
+    const QString tpl = cfg.activeSearchTemplate();
+    QString actionUrl = QStringLiteral("https://html.duckduckgo.com/html/");
+    QString queryParam = QStringLiteral("q");
+    if (tpl.contains(QLatin1String("wikipedia.org"))) {
+        actionUrl = QStringLiteral("https://en.wikipedia.org/w/index.php");
+        queryParam = QStringLiteral("search");
+    } else if (tpl.contains(QLatin1String("bing.com"))) {
+        actionUrl = QStringLiteral("https://www.bing.com/search");
+    } else if (tpl.contains(QLatin1String("google.com"))) {
+        actionUrl = QStringLiteral("https://www.google.com/search");
+    } else if (tpl.contains(QLatin1String("brave.com"))) {
+        actionUrl = QStringLiteral("https://search.brave.com/search");
+    }
 
     return QStringLiteral(R"HTML(<!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
 <meta charset="utf-8">
-<title>Hooda — Dashboard</title>
+<title>New tab</title>
 <style>
-body {
+* { box-sizing: border-box; }
+html, body {
     margin: 0;
-    padding: 36px 24px;
-    font-family: -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif;
-    background-color: #0b1120;
-    color: #e2e8f0;
-    line-height: 1.55;
+    padding: 0;
+    height: 100%;
+    background-color: #12A5A1;
+    color: #1B1513;
+    font-family: 'Figtree', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    overflow: hidden;
 }
-.wrap {
-    max-width: 820px;
-    margin: 0 auto;
+.canvas {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    min-height: 620px;
+    background-color: #12A5A1;
 }
-.hero {
-    background-color: #131c31;
-    border: 1px solid #24324d;
-    padding: 30px 32px;
-    margin-bottom: 18px;
+.left-col {
+    position: relative;
+    z-index: 2;
+    padding: 150px 0 0 76px;
+    max-width: 560px;
 }
-.badges {
-    margin-bottom: 14px;
+.wordmark {
+    display: block;
+    height: 64px;
+    width: auto;
+    margin: 0 0 28px 0;
 }
-.badge {
-    display: inline-block;
-    background-color: #0ea5e9;
-    color: #082f49;
-    padding: 4px 10px;
-    font-size: 11px;
-    font-weight: bold;
-    letter-spacing: 0.4px;
-    margin-right: 6px;
+.search-box {
+    display: flex;
+    align-items: center;
+    background-color: #FFFFFF;
+    border-radius: 14px;
+    padding: 6px 8px 6px 18px;
+    width: 440px;
+    max-width: 100%;
 }
-.badge.alt {
-    background-color: #1e293b;
-    color: #7dd3fc;
-    border: 1px solid #334155;
+.search-box input[type="text"] {
+    flex: 1;
+    border: none;
+    outline: none;
+    background-color: #FFFFFF;
+    color: #1B1513;
+    font-size: 16px;
+    padding: 10px 6px;
+    font-family: 'Figtree', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
 }
-h1 {
-    margin: 0 0 8px 0;
-    color: #f8fafc;
-    font-size: 30px;
-}
-.lead {
-    color: #94a3b8;
-    margin: 0 0 22px 0;
-    font-size: 15px;
-}
-.search-panel {
-    background-color: #0b1120;
-    border: 1px solid #24324d;
-    padding: 14px 16px;
-    margin-bottom: 18px;
-}
-.search-panel input[type="text"] {
-    width: 74%;
-    padding: 9px 12px;
-    font-size: 15px;
-    background-color: #ffffff;
-    color: #0f172a;
-    border: 1px solid #cbd5e1;
-}
-.search-panel input[type="submit"] {
-    padding: 9px 18px;
+.search-box button {
+    border: none;
+    background-color: #1B1513;
+    color: #FFFFFF;
+    border-radius: 10px;
+    padding: 10px 18px;
     font-size: 14px;
-    font-weight: bold;
-    background-color: #0ea5e9;
-    color: #ffffff;
-    border: 1px solid #0284c7;
+    font-weight: 600;
     cursor: pointer;
+    font-family: 'Figtree', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
 }
 .quick-links {
-    margin-top: 10px;
-    font-size: 13px;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin-top: 22px;
 }
 .quick-links a {
-    display: inline-block;
-    background-color: #1e293b;
-    border: 1px solid #334155;
-    color: #7dd3fc;
-    padding: 6px 12px;
-    margin-right: 8px;
-    margin-top: 6px;
+    color: #1B1513;
+    background-color: rgba(255, 255, 255, 0.28);
     text-decoration: none;
+    padding: 7px 14px;
+    border-radius: 10px;
+    font-size: 14px;
+    font-weight: 600;
 }
 .quick-links a:hover {
-    background-color: #27354d;
+    background-color: rgba(255, 255, 255, 0.48);
 }
-.card {
-    background-color: #131c31;
-    border: 1px solid #24324d;
-    padding: 22px 26px;
-    margin-bottom: 18px;
+.shannon {
+    position: fixed;
+    right: 36px;
+    bottom: 0;
+    width: 420px;
+    height: 420px;
+    pointer-events: none;
+    z-index: 1;
 }
-.card h2 {
+</style>
+</head>
+<body>
+<div class="canvas">
+    <div class="left-col">
+        <img class="wordmark" src="qrc:/hooda/brand/wordmark-on-colour.png" alt="hooda" />
+        <form class="search-box" action="%1" method="get">
+            <input type="text" name="%2" placeholder="Search the web" autocomplete="off" />
+            <button type="submit">Search</button>
+        </form>
+        <div class="quick-links">
+            <a href="https://html.duckduckgo.com/html/">DuckDuckGo</a>
+            <a href="https://en.wikipedia.org">Wikipedia</a>
+            <a href="https://news.ycombinator.com">Hacker News</a>
+            <a href="https://github.com/ShalalaX/neo-nexus">GitHub</a>
+        </div>
+    </div>
+    <img class="shannon" src="qrc:/hooda/brand/icon-square-512.png" alt="" />
+</div>
+</body>
+</html>
+)HTML").arg(actionUrl.toHtmlEscaped(), queryParam.toHtmlEscaped());
+}
+
+// Private Window Page — faithful to Hooda Brand Guidelines v2.0 (Page 15):
+// Warm black (#1B1513) ground, fawn-coat private icon centered, plain calm copy.
+static QString privateTabHtml() {
+    return QStringLiteral(R"HTML(<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Private tab</title>
+<style>
+* { box-sizing: border-box; }
+html, body {
+    margin: 0;
+    padding: 0;
+    height: 100%;
+    background-color: #1B1513;
+    color: #FFFFFF;
+    font-family: 'Figtree', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+}
+.wrap {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    min-height: 540px;
+    padding: 48px 24px;
+    text-align: center;
+}
+.mark {
+    width: 170px;
+    height: 170px;
+    margin-bottom: 24px;
+}
+h1 {
     margin: 0 0 12px 0;
-    font-size: 17px;
-    color: #38bdf8;
+    font-family: 'Outfit', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    font-size: 28px;
+    font-weight: 600;
+    color: #FFFFFF;
 }
-table.grid {
-    width: 100%;
-    border-collapse: collapse;
-}
-table.grid th, table.grid td {
-    border: 1px solid #24324d;
-    padding: 9px 12px;
-    text-align: left;
-    font-size: 13px;
-}
-table.grid th {
-    background-color: #0b1120;
-    color: #7dd3fc;
-}
-#js-status {
-    margin-top: 14px;
-    padding: 12px 14px;
-    background-color: #064e3b;
-    border: 1px solid #10b981;
-    color: #a7f3d0;
-    font-size: 13px;
-    font-weight: bold;
-}
-.interactive-row {
-    margin-top: 12px;
-}
-.interactive-row button {
-    padding: 7px 14px;
-    font-size: 13px;
-    background-color: #1e293b;
-    color: #f8fafc;
-    border: 1px solid #475569;
-    cursor: pointer;
+p {
+    margin: 0;
+    max-width: 440px;
+    font-size: 16px;
+    line-height: 1.55;
+    color: #D6CFC9;
 }
 </style>
 </head>
 <body>
 <div class="wrap">
-    <div class="hero">
-        <div class="badges">
-            <span class="badge">HOODA 0.3</span>
-            <span class="badge alt">KHTML · QT 6</span>
-            <span class="badge alt">%1</span>
-            <span class="badge alt">CSS GRID · FLEXBOX · VAR() · CALC()</span>
-            <span class="badge alt">WEBEXTENSIONS MV2/MV3</span>
-        </div>
-        <h1>Hooda Browser</h1>
-        <p class="lead">Fast, independent open-source C++17 browser continuing KHTML with modern CSS layout and ES2023+ JavaScript (QuickJS-ng).</p>
-        <div class="search-panel">
-            <form action="https://html.duckduckgo.com/html/" method="get">
-                <input type="text" name="q" placeholder="Search the web with DuckDuckGo..." />
-                <input type="submit" value="Search" />
-            </form>
-            <div class="quick-links">
-                <a href="https://html.duckduckgo.com/html/">DuckDuckGo</a>
-                <a href="https://en.wikipedia.org">Wikipedia</a>
-                <a href="https://news.ycombinator.com">Hacker News</a>
-                <a href="https://www.bing.com">Bing</a>
-                <a href="https://github.com/ShalalaX/neo-nexus">GitHub Repo</a>
-            </div>
-        </div>
-        <div id="js-status">Checking NexusJS ES2023+ runtime...</div>
-        <div class="interactive-row">
-            <button id="demo-btn" type="button">Test Live ES2023+ Event Listener (0 clicks)</button>
-        </div>
-    </div>
-
-    <div class="card">
-        <h2>Engine Subsystems</h2>
-        <table class="grid">
-            <tr><th>Subsystem</th><th>Implementation</th><th>Status</th></tr>
-            <tr><td>Layout &amp; Rendering</td><td>NexusCore (KHTML C++17 / Qt 6)</td><td>Active</td></tr>
-            <tr><td>JavaScript Runtime</td><td>NexusJS (QuickJS-ng ES2023+ / ES2024)</td><td>Active</td></tr>
-            <tr><td>Networking &amp; Fetch</td><td>Qt 6 QNetworkAccessManager + TLS</td><td>Active</td></tr>
-            <tr><td>Developer Tools</td><td>Live JS Console REPL + Source Inspector (Cmd+Opt+I)</td><td>Active</td></tr>
-        </table>
-    </div>
+    <img class="mark" src="qrc:/hooda/brand/icon-private-512.png" alt="Hooda private window" />
+    <h1>Private window</h1>
+    <p>Hooda won&#39;t save this window&#39;s history or cookies. Your network and the sites you visit can still see you.</p>
 </div>
-<script>
-(async () => {
-    const features = [];
-    const arrow = (a, b) => a + b;
-    if (arrow(20, 22) === 42) features.push('ES6 Arrows');
-    const [x, ...rest] = [1, 2, 3];
-    if (x === 1 && rest.length === 2) features.push('Destructuring');
-    const map = new Map([['engine', 'NexusJS']]);
-    if (map.get('engine') === 'NexusJS') features.push('Map/Set');
-    const val = await Promise.resolve('async/await');
-    if (val === 'async/await') features.push('Promises & async/await');
-    const uuid = (typeof crypto !== 'undefined' && crypto.randomUUID) ? crypto.randomUUID().slice(0, 8) : 'n/a';
-    const el = document.getElementById('js-status');
-    if (el) {
-        el.textContent = `NexusJS Active (${features.join(' · ')}) · Session ${uuid}`;
-    }
-    let clicks = 0;
-    const btn = document.getElementById('demo-btn');
-    if (btn) {
-        btn.addEventListener('click', () => {
-            clicks += 1;
-            btn.textContent = `Live NexusJS Clicks: ${clicks}`;
-            console.log(`Dashboard button clicked (${clicks})`);
-        });
-    }
-    console.info('Hooda dashboard initialized with NexusJS ES2023+');
-})();
-</script>
 </body>
 </html>
-)HTML").arg(engineBadge);
+)HTML");
 }
 
-static QString buildThemeStylesheet(bool dark) {
-    if (dark) {
+// Hooda Brand Guidelines v2.0 Theme Stylesheets:
+// - Default / Hooda (Light): Bandana Teal (#12A5A1) tab strip, Blaze White (#FFFFFF) active tab & toolbar,
+//   Sand (#F4EDE4) omnibox & quiet surfaces, Mask (#1B1513) text on teal/white/sand/lilac, Deep Teal (#0A6664) links.
+// - Dark / Private: Mask warm black (#1B1513) chrome, warm #261F1C omnibox & cards, Blaze White (#FFFFFF) text,
+//   Coat (#D6A469) warm accents (WCAG 8.0:1 on Mask).
+static QString buildThemeStylesheet(bool dark, bool privateMode) {
+    if (dark || privateMode) {
         return QStringLiteral(R"QSS(
 QMainWindow, QWidget#ChromeRoot {
-    background-color: #0b1120;
-    color: #e2e8f0;
+    background-color: #1B1513;
+    color: #FFFFFF;
+}
+QMenuBar {
+    background-color: #1B1513;
+    color: #E7E0DA;
+    border-bottom: 1px solid #2B221F;
+}
+QMenuBar::item:selected {
+    background-color: #2E2521;
+    color: #FFFFFF;
+}
+QMenu {
+    background-color: #241D1A;
+    color: #FFFFFF;
+    border: 1px solid #3A302B;
+}
+QMenu::item:selected {
+    background-color: #D6A469;
+    color: #1B1513;
+}
+QWidget#TabStrip {
+    background-color: #1B1513;
+}
+QTabBar#BrowserTabBar {
+    background-color: #1B1513;
+    qproperty-drawBase: 0;
+}
+QTabBar#BrowserTabBar::tab {
+    background-color: #1B1513;
+    color: #B5ACA6;
+    border: none;
+    border-top-left-radius: 10px;
+    border-top-right-radius: 10px;
+    padding: 8px 14px;
+    margin-top: 6px;
+    margin-left: 4px;
+    min-width: 120px;
+    max-width: 220px;
+}
+QTabBar#BrowserTabBar::tab:selected {
+    background-color: #29211E;
+    color: #FFFFFF;
+    font-weight: 600;
+}
+QTabBar#BrowserTabBar::tab:hover:!selected {
+    background-color: #241D1A;
+    color: #FFFFFF;
+}
+QPushButton#NewTabBtn {
+    background-color: transparent;
+    color: #D6CFC9;
+    border: none;
+    border-radius: 13px;
+    min-width: 26px;
+    min-height: 26px;
+    margin: 6px 6px 2px 4px;
+    font-size: 16px;
+    font-weight: 600;
+}
+QPushButton#NewTabBtn:hover {
+    background-color: #2E2521;
+    color: #FFFFFF;
 }
 QWidget#NavBar {
-    background-color: #111827;
-    border-bottom: 1px solid #1f2937;
+    background-color: #29211E;
+    border-bottom: 1px solid #3A302B;
 }
 QWidget#BookmarksBar {
-    background-color: #0f172a;
-    border-bottom: 1px solid #1e293b;
+    background-color: #211A17;
+    border-bottom: 1px solid #332925;
 }
 QPushButton#NavBtn {
     background-color: transparent;
-    color: #cbd5e1;
+    color: #E7E0DA;
     border: none;
     border-radius: 14px;
     font-size: 15px;
@@ -284,274 +340,306 @@ QPushButton#NavBtn {
     padding: 0 6px;
 }
 QPushButton#NavBtn:hover {
-    background-color: #1f2937;
-    color: #ffffff;
+    background-color: #3A302B;
+    color: #FFFFFF;
 }
 QPushButton#NavBtn:disabled {
-    color: #475569;
+    color: #5C504A;
 }
 QPushButton#ActionBtn {
-    background-color: #1e293b;
-    color: #e2e8f0;
-    border: 1px solid #334155;
-    border-radius: 14px;
+    background-color: #332925;
+    color: #FFFFFF;
+    border: 1px solid #473A34;
+    border-radius: 10px;
     font-size: 12px;
     font-weight: 600;
-    padding: 4px 12px;
+    padding: 5px 12px;
 }
 QPushButton#ActionBtn:hover {
-    background-color: #334155;
-    color: #ffffff;
+    background-color: #423630;
 }
 QFrame#Omnibox {
-    background-color: #1e293b;
-    border: 1px solid #334155;
-    border-radius: 16px;
+    background-color: #1B1513;
+    border: 1px solid #3D322D;
+    border-radius: 10px;
 }
 QFrame#Omnibox:focus-within {
-    border: 1px solid #38bdf8;
-    background-color: #0f172a;
+    border: 1px solid #D6A469;
 }
 QLineEdit#UrlInput {
     background-color: transparent;
-    color: #f8fafc;
+    color: #FFFFFF;
     border: none;
     font-size: 13px;
-    padding: 4px 4px;
-    selection-background-color: #0284c7;
+    padding: 5px 4px;
+    selection-background-color: #D6A469;
+    selection-color: #1B1513;
 }
 QLabel#ProtoBadge {
-    color: #38bdf8;
+    color: #A89F9A;
     font-size: 12px;
     padding-left: 8px;
     padding-right: 4px;
 }
 QPushButton#BookmarkStar {
     background-color: transparent;
-    color: #94a3b8;
+    color: #A89F9A;
     border: none;
     font-size: 15px;
     padding: 0 8px 0 4px;
 }
 QPushButton#BookmarkStar:hover {
-    color: #fbbf24;
+    color: #D6A469;
 }
 QPushButton#BookmarkPill {
     background-color: transparent;
-    color: #cbd5e1;
+    color: #D6CFC9;
     border: none;
-    border-radius: 10px;
+    border-radius: 8px;
     padding: 3px 10px;
     font-size: 12px;
 }
 QPushButton#BookmarkPill:hover {
-    background-color: #1e293b;
-    color: #ffffff;
-}
-QTabWidget#BrowserTabs::pane {
-    border: none;
-    background-color: #0b1120;
-}
-QTabWidget#BrowserTabs > QTabBar {
-    background-color: #0b1120;
-}
-QTabWidget#BrowserTabs > QTabBar::tab {
-    background-color: #111827;
-    color: #94a3b8;
-    border: 1px solid #1e293b;
-    border-bottom: none;
-    border-top-left-radius: 8px;
-    border-top-right-radius: 8px;
-    padding: 7px 14px;
-    margin-top: 4px;
-    margin-left: 4px;
-    min-width: 110px;
-    max-width: 220px;
-}
-QTabWidget#BrowserTabs > QTabBar::tab:selected {
-    background-color: #1e293b;
-    color: #f8fafc;
-    border-color: #334155;
-    font-weight: 600;
-}
-QTabWidget#BrowserTabs > QTabBar::tab:hover:!selected {
-    background-color: #172033;
-    color: #e2e8f0;
-}
-QPushButton#NewTabCornerBtn {
-    background-color: #1e293b;
-    color: #e2e8f0;
-    border: 1px solid #334155;
-    border-radius: 12px;
-    min-width: 24px;
-    min-height: 24px;
-    margin: 4px 8px;
-    font-weight: bold;
-}
-QPushButton#NewTabCornerBtn:hover {
-    background-color: #0284c7;
-    color: #ffffff;
+    background-color: #332925;
+    color: #FFFFFF;
 }
 QStatusBar {
-    background-color: #0f172a;
-    color: #94a3b8;
-    border-top: 1px solid #1e293b;
+    background-color: #1B1513;
+    color: #A89F9A;
+    border-top: 1px solid #2E2521;
     font-size: 11px;
 }
 QDockWidget {
-    color: #e2e8f0;
+    color: #FFFFFF;
 }
 QDockWidget::title {
-    background-color: #111827;
+    background-color: #241D1A;
     padding: 6px 10px;
-    border-top: 1px solid #1f2937;
+    border-top: 1px solid #3A302B;
     font-weight: 600;
 }
 QPlainTextEdit#ConsoleOutput, QPlainTextEdit#SourceView {
-    background-color: #0b1120;
-    color: #e2e8f0;
+    background-color: #1B1513;
+    color: #F4EDE4;
     border: none;
-    font-family: Menlo, Monaco, monospace;
+    font-family: Consolas, Menlo, Monaco, monospace;
     font-size: 12px;
 }
 QLineEdit#ConsoleInput {
-    background-color: #111827;
-    color: #38bdf8;
+    background-color: #241D1A;
+    color: #D6A469;
     border: none;
-    border-top: 1px solid #1f2937;
+    border-top: 1px solid #3A302B;
     padding: 7px 10px;
-    font-family: Menlo, Monaco, monospace;
+    font-family: Consolas, Menlo, Monaco, monospace;
     font-size: 12px;
 }
-/* Keep web page canvases light by default unless page CSS overrides */
 KHTMLView {
-    background-color: #ffffff;
+    background-color: #FFFFFF;
 }
-/* Modern Settings Page */
-QWidget#SettingsPageRoot, QStackedWidget#SettingsContent, QWidget#SettingsSectionBody, QWidget#SettingsPageRoot QScrollArea, QWidget#SettingsPageRoot QScrollArea > QWidget > QWidget {
-    background-color: #0b1120;
-    color: #e2e8f0;
+/* Hooda Dark Settings Page (Mask #1B1513 + Coat #D6A469) */
+QWidget#SettingsPageRoot, QStackedWidget#SettingsContent, QWidget#SettingsSectionBody,
+QWidget#SettingsPageRoot QScrollArea, QWidget#SettingsPageRoot QScrollArea > QWidget > QWidget {
+    background-color: #1B1513;
+    color: #FFFFFF;
 }
 QWidget#SettingsPageRoot QLabel, QWidget#SettingsPageRoot QCheckBox {
-    color: #e2e8f0;
+    color: #FFFFFF;
     background-color: transparent;
 }
 QFrame#SettingsSidebar {
-    background-color: #111827;
-    border-right: 1px solid #1e293b;
-}
-QLabel#SettingsBrand {
-    font-size: 20px;
-    font-weight: 700;
-    color: #38bdf8;
+    background-color: #231C19;
+    border-right: 1px solid #362C28;
 }
 QLabel#SettingsBrandSub {
-    font-size: 11px;
-    color: #64748b;
+    font-size: 12px;
+    color: #B5ACA6;
 }
 QListWidget#SettingsNavList {
     background-color: transparent;
-    color: #cbd5e1;
+    color: #D6CFC9;
     outline: none;
     font-size: 13px;
 }
 QListWidget#SettingsNavList::item {
-    padding: 9px 10px;
+    padding: 9px 12px;
     border-radius: 8px;
     margin: 2px 0;
 }
 QListWidget#SettingsNavList::item:selected {
-    background-color: #1e293b;
-    color: #38bdf8;
+    background-color: #D6A469;
+    color: #1B1513;
     font-weight: 600;
 }
 QListWidget#SettingsNavList::item:hover:!selected {
-    background-color: #172033;
+    background-color: #302622;
+    color: #FFFFFF;
 }
 QLabel#SavedToast {
-    background-color: #064e3b;
-    color: #a7f3d0;
-    border: 1px solid #10b981;
+    background-color: #D6A469;
+    color: #1B1513;
     border-radius: 8px;
     padding: 6px 10px;
     font-size: 12px;
     font-weight: 600;
 }
 QLabel#SectionHeading {
-    font-size: 24px;
-    font-weight: 700;
-    color: #f8fafc;
+    font-size: 26px;
+    font-weight: 600;
+    color: #FFFFFF;
 }
 QFrame#SettingsCard {
-    background-color: #131c31;
-    border: 1px solid #24324d;
+    background-color: #241D1A;
+    border: 1px solid #382E29;
     border-radius: 12px;
+}
+QFrame#AboutHeroCard {
+    background-color: #B9A7E8;
+    border: none;
+    border-radius: 14px;
+}
+QFrame#AboutHeroCard QLabel {
+    color: #1B1513;
 }
 QLabel#CardTitle {
     font-size: 15px;
     font-weight: 600;
-    color: #f1f5f9;
+    color: #FFFFFF;
 }
 QLabel#CardSubtitle {
-    font-size: 12px;
-    color: #94a3b8;
+    font-size: 13px;
+    color: #C2B8B2;
 }
 QWidget#SettingsPageRoot QComboBox, QWidget#SettingsPageRoot QLineEdit {
-    background-color: #0b1120;
-    color: #f8fafc;
-    border: 1px solid #334155;
-    border-radius: 6px;
-    padding: 6px 10px;
+    background-color: #1B1513;
+    color: #FFFFFF;
+    border: 1px solid #473B35;
+    border-radius: 8px;
+    padding: 7px 10px;
 }
 QWidget#SettingsPageRoot QPushButton {
-    background-color: #0284c7;
-    color: #ffffff;
+    background-color: #D6A469;
+    color: #1B1513;
     border: none;
-    border-radius: 6px;
-    padding: 7px 14px;
+    border-radius: 8px;
+    padding: 8px 16px;
     font-weight: 600;
 }
 QWidget#SettingsPageRoot QPushButton:hover {
-    background-color: #0ea5e9;
+    background-color: #E0B580;
 }
 QWidget#SettingsPageRoot QPushButton#DangerButton {
-    background-color: #991b1b;
+    background-color: #DC2626;
+    color: #FFFFFF;
 }
 QWidget#SettingsPageRoot QPushButton#DangerButton:hover {
-    background-color: #dc2626;
+    background-color: #B91C1C;
 }
 QWidget#SettingsPageRoot QPushButton#SecondaryButton {
-    background-color: #334155;
+    background-color: #382E29;
+    color: #FFFFFF;
 }
 QWidget#SettingsPageRoot QPushButton#SecondaryButton:hover {
-    background-color: #475569;
+    background-color: #4A3D37;
 }
 QWidget#SettingsPageRoot QListWidget {
-    background-color: #0b1120;
-    color: #e2e8f0;
-    border: 1px solid #24324d;
+    background-color: #1B1513;
+    color: #FFFFFF;
+    border: 1px solid #382E29;
     border-radius: 8px;
+}
+QWidget#SettingsPageRoot QListWidget#SettingsNavList {
+    background-color: transparent;
+    border: none;
 }
 )QSS");
     }
 
-    // Crisp Light Theme
+    // Hooda Signature Theme (Brand Guidelines v2.0, Pages 11-14):
+    // Bandana Teal (#12A5A1) tab strip, Blaze White (#FFFFFF) active tab & toolbar,
+    // Sand (#F4EDE4) omnibox & quiet surfaces, Mask (#1B1513) text on teal/white/sand/lilac.
     return QStringLiteral(R"QSS(
 QMainWindow, QWidget#ChromeRoot {
-    background-color: #f1f5f9;
-    color: #0f172a;
+    background-color: #FFFFFF;
+    color: #1B1513;
+}
+QMenuBar {
+    background-color: #12A5A1;
+    color: #1B1513;
+    border: none;
+}
+QMenuBar::item {
+    background-color: transparent;
+    color: #1B1513;
+    padding: 4px 10px;
+}
+QMenuBar::item:selected {
+    background-color: rgba(255, 255, 255, 0.25);
+    color: #1B1513;
+}
+QMenu {
+    background-color: #FFFFFF;
+    color: #1B1513;
+    border: 1px solid #E4DBD0;
+}
+QMenu::item:selected {
+    background-color: #F4EDE4;
+    color: #1B1513;
+}
+QWidget#TabStrip {
+    background-color: #12A5A1;
+}
+QTabBar#BrowserTabBar {
+    background-color: #12A5A1;
+    qproperty-drawBase: 0;
+}
+QTabBar#BrowserTabBar::tab {
+    background-color: transparent;
+    color: #1B1513;
+    border: none;
+    border-top-left-radius: 10px;
+    border-top-right-radius: 10px;
+    padding: 8px 14px;
+    margin-top: 6px;
+    margin-left: 4px;
+    min-width: 120px;
+    max-width: 220px;
+}
+QTabBar#BrowserTabBar::tab:selected {
+    background-color: #FFFFFF;
+    color: #1B1513;
+    font-weight: 600;
+}
+QTabBar#BrowserTabBar::tab:hover:!selected {
+    background-color: rgba(255, 255, 255, 0.22);
+    color: #1B1513;
+}
+QPushButton#NewTabBtn {
+    background-color: transparent;
+    color: #1B1513;
+    border: none;
+    border-radius: 13px;
+    min-width: 26px;
+    min-height: 26px;
+    margin: 6px 6px 2px 4px;
+    font-size: 16px;
+    font-weight: 600;
+}
+QPushButton#NewTabBtn:hover {
+    background-color: rgba(255, 255, 255, 0.28);
+    color: #1B1513;
 }
 QWidget#NavBar {
-    background-color: #ffffff;
-    border-bottom: 1px solid #e2e8f0;
+    background-color: #FFFFFF;
+    border-bottom: 1px solid #E8E0D6;
 }
 QWidget#BookmarksBar {
-    background-color: #f8fafc;
-    border-bottom: 1px solid #e2e8f0;
+    background-color: #F4EDE4;
+    border-bottom: 1px solid #E5DCD0;
 }
 QPushButton#NavBtn {
     background-color: transparent;
-    color: #334155;
+    color: #1B1513;
     border: none;
     border-radius: 14px;
     font-size: 15px;
@@ -560,221 +648,224 @@ QPushButton#NavBtn {
     padding: 0 6px;
 }
 QPushButton#NavBtn:hover {
-    background-color: #e2e8f0;
-    color: #0f172a;
+    background-color: #F4EDE4;
+    color: #1B1513;
 }
 QPushButton#NavBtn:disabled {
-    color: #cbd5e1;
+    color: #B9B0A7;
 }
 QPushButton#ActionBtn {
-    background-color: #f1f5f9;
-    color: #0f172a;
-    border: 1px solid #cbd5e1;
-    border-radius: 14px;
+    background-color: #F4EDE4;
+    color: #1B1513;
+    border: 1px solid #E4DBD0;
+    border-radius: 10px;
     font-size: 12px;
     font-weight: 600;
-    padding: 4px 12px;
+    padding: 5px 12px;
 }
 QPushButton#ActionBtn:hover {
-    background-color: #e2e8f0;
+    background-color: #EAE0D3;
 }
 QFrame#Omnibox {
-    background-color: #f1f5f9;
-    border: 1px solid #cbd5e1;
-    border-radius: 16px;
+    background-color: #F4EDE4;
+    border: 1px solid #E8E0D6;
+    border-radius: 10px;
 }
 QFrame#Omnibox:focus-within {
-    border: 1px solid #0284c7;
-    background-color: #ffffff;
+    border: 1px solid #1B1513;
+    background-color: #FFFFFF;
 }
 QLineEdit#UrlInput {
     background-color: transparent;
-    color: #0f172a;
+    color: #1B1513;
     border: none;
     font-size: 13px;
-    padding: 4px 4px;
+    padding: 5px 4px;
+    selection-background-color: #12A5A1;
+    selection-color: #1B1513;
 }
 QLabel#ProtoBadge {
-    color: #0284c7;
+    color: #57534E;
     font-size: 12px;
     padding-left: 8px;
     padding-right: 4px;
 }
 QPushButton#BookmarkStar {
     background-color: transparent;
-    color: #64748b;
+    color: #57534E;
     border: none;
     font-size: 15px;
     padding: 0 8px 0 4px;
 }
 QPushButton#BookmarkStar:hover {
-    color: #d97706;
+    color: #1B1513;
 }
 QPushButton#BookmarkPill {
     background-color: transparent;
-    color: #334155;
+    color: #1B1513;
     border: none;
-    border-radius: 10px;
+    border-radius: 8px;
     padding: 3px 10px;
     font-size: 12px;
 }
 QPushButton#BookmarkPill:hover {
-    background-color: #e2e8f0;
-}
-QTabWidget#BrowserTabs::pane {
-    border: none;
-    background-color: #ffffff;
-}
-QTabWidget#BrowserTabs > QTabBar {
-    background-color: #e2e8f0;
-}
-QTabWidget#BrowserTabs > QTabBar::tab {
-    background-color: #e2e8f0;
-    color: #475569;
-    border: 1px solid #cbd5e1;
-    border-bottom: none;
-    border-top-left-radius: 8px;
-    border-top-right-radius: 8px;
-    padding: 7px 14px;
-    margin-top: 4px;
-    margin-left: 4px;
-    min-width: 110px;
-    max-width: 220px;
-}
-QTabWidget#BrowserTabs > QTabBar::tab:selected {
-    background-color: #ffffff;
-    color: #0f172a;
-    font-weight: 600;
-}
-QPushButton#NewTabCornerBtn {
-    background-color: #ffffff;
-    color: #0f172a;
-    border: 1px solid #cbd5e1;
-    border-radius: 12px;
-    min-width: 24px;
-    min-height: 24px;
-    margin: 4px 8px;
-    font-weight: bold;
-}
-QPushButton#NewTabCornerBtn:hover {
-    background-color: #0284c7;
-    color: #ffffff;
+    background-color: #E7DDD0;
 }
 QStatusBar {
-    background-color: #f8fafc;
-    color: #475569;
-    border-top: 1px solid #e2e8f0;
+    background-color: #F4EDE4;
+    color: #57534E;
+    border-top: 1px solid #E5DCD0;
     font-size: 11px;
 }
+QDockWidget {
+    color: #1B1513;
+}
+QDockWidget::title {
+    background-color: #F4EDE4;
+    padding: 6px 10px;
+    border-top: 1px solid #E5DCD0;
+    font-weight: 600;
+}
 QPlainTextEdit#ConsoleOutput, QPlainTextEdit#SourceView {
-    background-color: #ffffff;
-    color: #0f172a;
+    background-color: #FFFFFF;
+    color: #1B1513;
     border: none;
-    font-family: Menlo, Monaco, monospace;
+    font-family: Consolas, Menlo, Monaco, monospace;
     font-size: 12px;
 }
 QLineEdit#ConsoleInput {
-    background-color: #f8fafc;
-    color: #0284c7;
+    background-color: #F4EDE4;
+    color: #0A6664;
     border: none;
-    border-top: 1px solid #e2e8f0;
+    border-top: 1px solid #E5DCD0;
     padding: 7px 10px;
-    font-family: Menlo, Monaco, monospace;
+    font-family: Consolas, Menlo, Monaco, monospace;
     font-size: 12px;
 }
 KHTMLView {
-    background-color: #ffffff;
+    background-color: #FFFFFF;
 }
-QWidget#SettingsPageRoot, QStackedWidget#SettingsContent, QWidget#SettingsSectionBody, QWidget#SettingsPageRoot QScrollArea, QWidget#SettingsPageRoot QScrollArea > QWidget > QWidget {
-    background-color: #f8fafc;
-    color: #0f172a;
+/* Hooda Settings Page (Sand #F4EDE4 quiet ground, White #FFFFFF cards, Mask #1B1513 text, Teal #12A5A1 active nav) */
+QWidget#SettingsPageRoot, QStackedWidget#SettingsContent, QWidget#SettingsSectionBody,
+QWidget#SettingsPageRoot QScrollArea, QWidget#SettingsPageRoot QScrollArea > QWidget > QWidget {
+    background-color: #F4EDE4;
+    color: #1B1513;
 }
 QWidget#SettingsPageRoot QLabel, QWidget#SettingsPageRoot QCheckBox {
-    color: #0f172a;
+    color: #1B1513;
     background-color: transparent;
 }
 QFrame#SettingsSidebar {
-    background-color: #ffffff;
-    border-right: 1px solid #e2e8f0;
-}
-QLabel#SettingsBrand {
-    font-size: 20px;
-    font-weight: 700;
-    color: #0284c7;
+    background-color: #FFFFFF;
+    border-right: 1px solid #E5DCD0;
 }
 QLabel#SettingsBrandSub {
-    font-size: 11px;
-    color: #64748b;
+    font-size: 12px;
+    color: #57534E;
 }
 QListWidget#SettingsNavList {
     background-color: transparent;
-    color: #334155;
+    color: #1B1513;
     outline: none;
     font-size: 13px;
 }
 QListWidget#SettingsNavList::item {
-    padding: 9px 10px;
+    padding: 9px 12px;
     border-radius: 8px;
     margin: 2px 0;
 }
 QListWidget#SettingsNavList::item:selected {
-    background-color: #e0f2fe;
-    color: #0369a1;
+    background-color: #12A5A1;
+    color: #1B1513;
     font-weight: 600;
 }
+QListWidget#SettingsNavList::item:hover:!selected {
+    background-color: #F4EDE4;
+}
 QLabel#SavedToast {
-    background-color: #dcfce7;
-    color: #166534;
-    border: 1px solid #86efac;
+    background-color: #12A5A1;
+    color: #1B1513;
     border-radius: 8px;
     padding: 6px 10px;
     font-size: 12px;
     font-weight: 600;
 }
 QLabel#SectionHeading {
-    font-size: 24px;
-    font-weight: 700;
-    color: #0f172a;
+    font-size: 26px;
+    font-weight: 600;
+    color: #1B1513;
 }
 QFrame#SettingsCard {
-    background-color: #ffffff;
-    border: 1px solid #e2e8f0;
+    background-color: #FFFFFF;
+    border: 1px solid #E5DCD0;
     border-radius: 12px;
+}
+QFrame#AboutHeroCard {
+    background-color: #B9A7E8;
+    border: none;
+    border-radius: 14px;
+}
+QFrame#AboutHeroCard QLabel {
+    color: #1B1513;
 }
 QLabel#CardTitle {
     font-size: 15px;
     font-weight: 600;
-    color: #0f172a;
+    color: #1B1513;
 }
 QLabel#CardSubtitle {
-    font-size: 12px;
-    color: #64748b;
+    font-size: 13px;
+    color: #57534E;
 }
 QWidget#SettingsPageRoot QComboBox, QWidget#SettingsPageRoot QLineEdit {
-    background-color: #ffffff;
-    color: #0f172a;
-    border: 1px solid #cbd5e1;
-    border-radius: 6px;
-    padding: 6px 10px;
+    background-color: #FFFFFF;
+    color: #1B1513;
+    border: 1px solid #D6CCC0;
+    border-radius: 8px;
+    padding: 7px 10px;
 }
 QWidget#SettingsPageRoot QPushButton {
-    background-color: #0284c7;
-    color: #ffffff;
+    background-color: #1B1513;
+    color: #FFFFFF;
     border: none;
-    border-radius: 6px;
-    padding: 7px 14px;
+    border-radius: 8px;
+    padding: 8px 16px;
     font-weight: 600;
 }
+QWidget#SettingsPageRoot QPushButton:hover {
+    background-color: #342A26;
+}
 QWidget#SettingsPageRoot QPushButton#DangerButton {
-    background-color: #dc2626;
+    background-color: #DC2626;
+    color: #FFFFFF;
+}
+QWidget#SettingsPageRoot QPushButton#DangerButton:hover {
+    background-color: #B91C1C;
 }
 QWidget#SettingsPageRoot QPushButton#SecondaryButton {
-    background-color: #64748b;
+    background-color: #F4EDE4;
+    color: #1B1513;
+    border: 1px solid #D6CCC0;
+}
+QWidget#SettingsPageRoot QPushButton#SecondaryButton:hover {
+    background-color: #E7DDD0;
+}
+QWidget#SettingsPageRoot QListWidget {
+    background-color: #FFFFFF;
+    color: #1B1513;
+    border: 1px solid #E5DCD0;
+    border-radius: 8px;
+}
+QWidget#SettingsPageRoot QListWidget#SettingsNavList {
+    background-color: transparent;
+    border: none;
 }
 )QSS");
 }
 
-BrowserWindow::BrowserWindow(const QUrl &initialUrl, QWidget *parent) : QMainWindow(parent) {
+BrowserWindow::BrowserWindow(const QUrl &initialUrl, bool privateMode, QWidget *parent)
+    : QMainWindow(parent), m_privateMode(privateMode) {
+    setWindowIcon(hoodaAppIcon(m_privateMode));
     setupUi();
     setupMenus();
     applyTheme();
@@ -789,13 +880,13 @@ BrowserWindow::BrowserWindow(const QUrl &initialUrl, QWidget *parent) : QMainWin
     Hooda::ExtensionManager::instance().setTabCallbacks(
         [this]() -> QJsonArray {
             QJsonArray arr;
-            const int cur = m_tabs ? m_tabs->currentIndex() : -1;
+            const int cur = m_tabBar ? m_tabBar->currentIndex() : -1;
             for (int i = 0; i < m_entries.size(); ++i) {
                 QJsonObject t;
                 t.insert(QStringLiteral("id"), i + 1);
                 t.insert(QStringLiteral("index"), i);
                 t.insert(QStringLiteral("active"), i == cur);
-                t.insert(QStringLiteral("title"), m_tabs ? m_tabs->tabText(i) : QString());
+                t.insert(QStringLiteral("title"), m_tabBar ? m_tabBar->tabText(i) : QString());
                 QString urlStr;
                 if (m_entries[i].part) {
                     urlStr = m_entries[i].part->url().toString();
@@ -812,6 +903,7 @@ BrowserWindow::BrowserWindow(const QUrl &initialUrl, QWidget *parent) : QMainWin
         }
     );
     rebuildExtensionsBar();
+
     connect(&NeoNexus::JS::ConsoleHub::instance(), &NeoNexus::JS::ConsoleHub::messageLogged,
             this, [this](KHTMLPart *senderPart, const QString &level, const QString &msg) {
         if (!senderPart || senderPart == currentPart()) {
@@ -819,9 +911,12 @@ BrowserWindow::BrowserWindow(const QUrl &initialUrl, QWidget *parent) : QMainWin
         }
     });
 
-    const QUrl startUrl = (initialUrl.isValid() && !initialUrl.isEmpty())
-        ? initialUrl
-        : BrowserSettings::instance().resolvedHomeUrl();
+    QUrl startUrl = initialUrl;
+    if (!startUrl.isValid() || startUrl.isEmpty()) {
+        startUrl = m_privateMode
+            ? QUrl(QStringLiteral("about:private"))
+            : BrowserSettings::instance().resolvedHomeUrl();
+    }
 
     if (startUrl.toString() == QLatin1String("about:settings")) {
         openSettingsTab();
@@ -830,8 +925,16 @@ BrowserWindow::BrowserWindow(const QUrl &initialUrl, QWidget *parent) : QMainWin
     }
 }
 
+bool BrowserWindow::isDarkUiActive() const {
+    if (m_privateMode) return true;
+    auto mode = BrowserSettings::instance().themeMode();
+    if (mode == BrowserSettings::ThemeMode::Dark) return true;
+    if (mode == BrowserSettings::ThemeMode::Light) return false;
+    return QApplication::palette().color(QPalette::Window).lightness() < 128;
+}
+
 void BrowserWindow::setupUi() {
-    setWindowTitle(QStringLiteral("Hooda"));
+    setWindowTitle(m_privateMode ? QStringLiteral("Private window — Hooda") : QStringLiteral("Hooda"));
     resize(1240, 840);
 
     auto *central = new QWidget(this);
@@ -840,11 +943,40 @@ void BrowserWindow::setupUi() {
     rootLay->setContentsMargins(0, 0, 0, 0);
     rootLay->setSpacing(0);
 
-    // 1. Sleek Navigation Bar
+    // 1. Top Tab Strip (Bandana Teal #12A5A1 in default mode, Mask #1B1513 in dark/private)
+    m_tabStrip = new QWidget(central);
+    m_tabStrip->setObjectName(QStringLiteral("TabStrip"));
+    auto *tabLay = new QHBoxLayout(m_tabStrip);
+    tabLay->setContentsMargins(8, 0, 8, 0);
+    tabLay->setSpacing(2);
+
+    m_tabBar = new QTabBar(m_tabStrip);
+    m_tabBar->setObjectName(QStringLiteral("BrowserTabBar"));
+    m_tabBar->setTabsClosable(true);
+    m_tabBar->setExpanding(false);
+    m_tabBar->setElideMode(Qt::ElideRight);
+    m_tabBar->setIconSize(QSize(16, 16));
+    connect(m_tabBar, &QTabBar::currentChanged, this, &BrowserWindow::onTabChanged);
+    connect(m_tabBar, &QTabBar::tabCloseRequested, this, &BrowserWindow::onTabCloseRequested);
+    tabLay->addWidget(m_tabBar);
+
+    m_newTabBtn = new QPushButton(QStringLiteral("+"), m_tabStrip);
+    m_newTabBtn->setObjectName(QStringLiteral("NewTabBtn"));
+    m_newTabBtn->setToolTip(QStringLiteral("New tab"));
+    m_newTabBtn->setCursor(Qt::PointingHandCursor);
+    connect(m_newTabBtn, &QPushButton::clicked, this, [this]() {
+        createTab(m_privateMode
+                      ? QUrl(QStringLiteral("about:private"))
+                      : BrowserSettings::instance().resolvedNewTabUrl());
+    });
+    tabLay->addWidget(m_newTabBtn);
+    tabLay->addStretch();
+
+    // 2. Navigation Bar (Blaze White #FFFFFF with Sand #F4EDE4 omnibox)
     m_navBar = new QWidget(central);
     m_navBar->setObjectName(QStringLiteral("NavBar"));
     auto *navLay = new QHBoxLayout(m_navBar);
-    navLay->setContentsMargins(10, 7, 10, 7);
+    navLay->setContentsMargins(10, 8, 10, 8);
     navLay->setSpacing(6);
 
     m_backBtn = new QPushButton(QStringLiteral("←"), m_navBar);
@@ -856,9 +988,9 @@ void BrowserWindow::setupUi() {
         b->setCursor(Qt::PointingHandCursor);
         navLay->addWidget(b);
     }
-    m_backBtn->setToolTip(QStringLiteral("Back (Cmd+[)"));
-    m_forwardBtn->setToolTip(QStringLiteral("Forward (Cmd+])"));
-    m_reloadBtn->setToolTip(QStringLiteral("Reload (Cmd+R)"));
+    m_backBtn->setToolTip(QStringLiteral("Back"));
+    m_forwardBtn->setToolTip(QStringLiteral("Forward"));
+    m_reloadBtn->setToolTip(QStringLiteral("Reload page"));
     m_homeBtn->setToolTip(QStringLiteral("Home"));
 
     connect(m_backBtn, &QPushButton::clicked, this, &BrowserWindow::onBack);
@@ -866,14 +998,14 @@ void BrowserWindow::setupUi() {
     connect(m_reloadBtn, &QPushButton::clicked, this, &BrowserWindow::onReload);
     connect(m_homeBtn, &QPushButton::clicked, this, &BrowserWindow::onHome);
 
-    // Pill Omnibox
+    // Sand rounded omnibox
     auto *omnibox = new QFrame(m_navBar);
     omnibox->setObjectName(QStringLiteral("Omnibox"));
     auto *omniLay = new QHBoxLayout(omnibox);
     omniLay->setContentsMargins(4, 2, 4, 2);
     omniLay->setSpacing(2);
 
-    m_protoBadge = new QLabel(QStringLiteral("⚡"), omnibox);
+    m_protoBadge = new QLabel(QString(), omnibox);
     m_protoBadge->setObjectName(QStringLiteral("ProtoBadge"));
     omniLay->addWidget(m_protoBadge);
 
@@ -899,21 +1031,21 @@ void BrowserWindow::setupUi() {
     extLay->setSpacing(4);
     navLay->addWidget(m_extensionsBar);
 
-    m_devToolsBtn = new QPushButton(QStringLiteral(">_ DevTools"), m_navBar);
+    m_devToolsBtn = new QPushButton(QStringLiteral("Developer tools"), m_navBar);
     m_devToolsBtn->setObjectName(QStringLiteral("ActionBtn"));
-    m_devToolsBtn->setToolTip(QStringLiteral("Toggle NexusJS Console & Source Inspector (Cmd+Option+I)"));
+    m_devToolsBtn->setToolTip(QStringLiteral("Toggle developer tools"));
     m_devToolsBtn->setCursor(Qt::PointingHandCursor);
     connect(m_devToolsBtn, &QPushButton::clicked, this, &BrowserWindow::onToggleDevTools);
     navLay->addWidget(m_devToolsBtn);
 
-    m_settingsBtn = new QPushButton(QStringLiteral("⚙ Settings"), m_navBar);
+    m_settingsBtn = new QPushButton(QStringLiteral("Settings"), m_navBar);
     m_settingsBtn->setObjectName(QStringLiteral("ActionBtn"));
-    m_settingsBtn->setToolTip(QStringLiteral("Open Settings (Cmd+,)"));
+    m_settingsBtn->setToolTip(QStringLiteral("Open settings"));
     m_settingsBtn->setCursor(Qt::PointingHandCursor);
     connect(m_settingsBtn, &QPushButton::clicked, this, &BrowserWindow::onOpenSettings);
     navLay->addWidget(m_settingsBtn);
 
-    // 2. Bookmarks Bar
+    // 3. Bookmarks Bar (hidden in private windows by default)
     m_bookmarksBar = new QWidget(central);
     m_bookmarksBar->setObjectName(QStringLiteral("BookmarksBar"));
     auto *bmLay = new QHBoxLayout(m_bookmarksBar);
@@ -921,26 +1053,13 @@ void BrowserWindow::setupUi() {
     bmLay->setSpacing(4);
     rebuildBookmarksBar();
 
-    // 3. Tabs
-    m_tabs = new QTabWidget(central);
-    m_tabs->setObjectName(QStringLiteral("BrowserTabs"));
-    m_tabs->setTabsClosable(true);
-    m_tabs->setMovable(false);
-    m_tabs->setDocumentMode(true);
-    auto *newTabBtn = new QPushButton(QStringLiteral("+"), m_tabs);
-    newTabBtn->setObjectName(QStringLiteral("NewTabCornerBtn"));
-    newTabBtn->setToolTip(QStringLiteral("New Tab (Cmd+T)"));
-    newTabBtn->setCursor(Qt::PointingHandCursor);
-    connect(newTabBtn, &QPushButton::clicked, this, [this]() {
-        createTab(BrowserSettings::instance().resolvedNewTabUrl());
-    });
-    m_tabs->setCornerWidget(newTabBtn, Qt::TopRightCorner);
-    connect(m_tabs, &QTabWidget::currentChanged, this, &BrowserWindow::onTabChanged);
-    connect(m_tabs, &QTabWidget::tabCloseRequested, this, &BrowserWindow::onTabCloseRequested);
+    // 4. Tab Content Stack
+    m_tabStack = new QStackedWidget(central);
 
+    rootLay->addWidget(m_tabStrip);
     rootLay->addWidget(m_navBar);
     rootLay->addWidget(m_bookmarksBar);
-    rootLay->addWidget(m_tabs, 1);
+    rootLay->addWidget(m_tabStack, 1);
     setCentralWidget(central);
 
     // Status bar & Progress
@@ -951,10 +1070,10 @@ void BrowserWindow::setupUi() {
     m_progress->setRange(0, 100);
     m_progress->setVisible(false);
     statusBar()->addPermanentWidget(m_progress);
-    statusBar()->showMessage(QStringLiteral("Hooda 0.3 · CSS Grid / Flexbox / Visual Pack · WebExtensions · NexusJS ES2023+ ready"));
+    statusBar()->showMessage(QStringLiteral("Ready"));
 
-    // DevTools Drawer (Console REPL + Page Source)
-    m_devToolsDock = new QDockWidget(QStringLiteral("Hooda DevTools"), this);
+    // Developer Tools Drawer (Console REPL + DOM / Source)
+    m_devToolsDock = new QDockWidget(QStringLiteral("Developer tools"), this);
     m_devToolsTabs = new QTabWidget(m_devToolsDock);
 
     auto *consoleTab = new QWidget(m_devToolsTabs);
@@ -964,19 +1083,19 @@ void BrowserWindow::setupUi() {
     m_consoleOutput = new QPlainTextEdit(consoleTab);
     m_consoleOutput->setObjectName(QStringLiteral("ConsoleOutput"));
     m_consoleOutput->setReadOnly(true);
-    m_consoleOutput->setPlaceholderText(QStringLiteral("NexusJS ES2023+ console output appears here..."));
+    m_consoleOutput->setPlaceholderText(QStringLiteral("Console output appears here."));
     m_consoleInput = new QLineEdit(consoleTab);
     m_consoleInput->setObjectName(QStringLiteral("ConsoleInput"));
-    m_consoleInput->setPlaceholderText(QStringLiteral("> Evaluate modern JavaScript (ES2023+) in active tab..."));
+    m_consoleInput->setPlaceholderText(QStringLiteral("> Evaluate JavaScript in the active tab"));
     connect(m_consoleInput, &QLineEdit::returnPressed, this, &BrowserWindow::onConsoleCommand);
     conLay->addWidget(m_consoleOutput, 1);
     conLay->addWidget(m_consoleInput);
-    m_devToolsTabs->addTab(consoleTab, QStringLiteral("Console (NexusJS)"));
+    m_devToolsTabs->addTab(consoleTab, QStringLiteral("Console"));
 
     m_sourceView = new QPlainTextEdit(m_devToolsTabs);
     m_sourceView->setObjectName(QStringLiteral("SourceView"));
     m_sourceView->setReadOnly(true);
-    m_devToolsTabs->addTab(m_sourceView, QStringLiteral("DOM / Source"));
+    m_devToolsTabs->addTab(m_sourceView, QStringLiteral("Page source"));
 
     m_devToolsDock->setWidget(m_devToolsTabs);
     addDockWidget(Qt::BottomDockWidgetArea, m_devToolsDock);
@@ -985,17 +1104,26 @@ void BrowserWindow::setupUi() {
 
 void BrowserWindow::setupMenus() {
     auto *fileMenu = menuBar()->addMenu(QStringLiteral("&File"));
-    auto *newTabAct = fileMenu->addAction(QStringLiteral("New Tab"), this, [this]() {
-        createTab(BrowserSettings::instance().resolvedNewTabUrl());
+    auto *newTabAct = fileMenu->addAction(QStringLiteral("New tab"), this, [this]() {
+        createTab(m_privateMode
+                      ? QUrl(QStringLiteral("about:private"))
+                      : BrowserSettings::instance().resolvedNewTabUrl());
     });
     newTabAct->setShortcut(QKeySequence::AddTab);
 
-    auto *closeTabAct = fileMenu->addAction(QStringLiteral("Close Tab"), this, [this]() {
-        onTabCloseRequested(m_tabs->currentIndex());
+    auto *newPrivAct = fileMenu->addAction(QStringLiteral("New private window"), this, []() {
+        auto *pw = new BrowserWindow(QUrl(QStringLiteral("about:private")), true);
+        pw->setAttribute(Qt::WA_DeleteOnClose);
+        pw->show();
+    });
+    newPrivAct->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_N));
+
+    auto *closeTabAct = fileMenu->addAction(QStringLiteral("Close tab"), this, [this]() {
+        onTabCloseRequested(m_tabBar->currentIndex());
     });
     closeTabAct->setShortcut(QKeySequence::Close);
 
-    auto *focusUrlAct = fileMenu->addAction(QStringLiteral("Open Location..."), this, [this]() {
+    auto *focusUrlAct = fileMenu->addAction(QStringLiteral("Open location..."), this, [this]() {
         m_urlBar->setFocus();
         m_urlBar->selectAll();
     });
@@ -1007,26 +1135,26 @@ void BrowserWindow::setupMenus() {
     prefsAct->setMenuRole(QAction::PreferencesRole);
 
     auto *viewMenu = menuBar()->addMenu(QStringLiteral("&View"));
-    auto *reloadAct = viewMenu->addAction(QStringLiteral("Reload Page"), this, &BrowserWindow::onReload);
+    auto *reloadAct = viewMenu->addAction(QStringLiteral("Reload page"), this, &BrowserWindow::onReload);
     reloadAct->setShortcut(QKeySequence::Refresh);
 
-    auto *zoomInAct = viewMenu->addAction(QStringLiteral("Zoom In"), this, [this]() {
+    auto *zoomInAct = viewMenu->addAction(QStringLiteral("Zoom in"), this, [this]() {
         if (auto *p = currentPart()) p->setZoomFactor(qMin(300, p->zoomFactor() + 10));
     });
     zoomInAct->setShortcut(QKeySequence::ZoomIn);
 
-    auto *zoomOutAct = viewMenu->addAction(QStringLiteral("Zoom Out"), this, [this]() {
+    auto *zoomOutAct = viewMenu->addAction(QStringLiteral("Zoom out"), this, [this]() {
         if (auto *p = currentPart()) p->setZoomFactor(qMax(50, p->zoomFactor() - 10));
     });
     zoomOutAct->setShortcut(QKeySequence::ZoomOut);
 
-    auto *zoomResetAct = viewMenu->addAction(QStringLiteral("Actual Size"), this, [this]() {
+    auto *zoomResetAct = viewMenu->addAction(QStringLiteral("Actual size"), this, [this]() {
         if (auto *p = currentPart()) p->setZoomFactor(BrowserSettings::instance().defaultZoomPercent());
     });
     zoomResetAct->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_0));
 
     viewMenu->addSeparator();
-    auto *devToolsAct = viewMenu->addAction(QStringLiteral("Toggle DevTools Console"), this, &BrowserWindow::onToggleDevTools);
+    auto *devToolsAct = viewMenu->addAction(QStringLiteral("Developer tools"), this, &BrowserWindow::onToggleDevTools);
     devToolsAct->setShortcut(QKeySequence(Qt::CTRL | Qt::ALT | Qt::Key_I));
 
     auto *historyMenu = menuBar()->addMenu(QStringLiteral("&History"));
@@ -1037,20 +1165,19 @@ void BrowserWindow::setupMenus() {
 }
 
 void BrowserWindow::applyTheme() {
-    auto mode = BrowserSettings::instance().themeMode();
-    bool useDark = true;
-    if (mode == BrowserSettings::ThemeMode::Light) {
-        useDark = false;
-    } else if (mode == BrowserSettings::ThemeMode::System) {
-        useDark = (QApplication::palette().color(QPalette::Window).lightness() < 128);
+    const bool dark = isDarkUiActive();
+    setStyleSheet(buildThemeStylesheet(dark, m_privateMode));
+    for (const auto &entry : m_entries) {
+        if (entry.settingsPage) {
+            entry.settingsPage->setDarkTheme(dark);
+        }
     }
-    setStyleSheet(buildThemeStylesheet(useDark));
 }
 
 void BrowserWindow::rebuildBookmarksBar() {
     if (!m_bookmarksBar) return;
     auto &cfg = BrowserSettings::instance();
-    m_bookmarksBar->setVisible(cfg.showBookmarksBar());
+    m_bookmarksBar->setVisible(!m_privateMode && cfg.showBookmarksBar());
 
     auto *lay = qobject_cast<QHBoxLayout *>(m_bookmarksBar->layout());
     if (!lay) return;
@@ -1094,8 +1221,7 @@ void BrowserWindow::rebuildExtensionsBar() {
         auto *btn = new QPushButton(m_extensionsBar);
         btn->setObjectName(QStringLiteral("ActionBtn"));
         btn->setCursor(Qt::PointingHandCursor);
-        btn->setToolTip(QStringLiteral("%1 (%2) — Click to open extension popup")
-                            .arg(ext.actionTitle.isEmpty() ? ext.name : ext.actionTitle, ext.version));
+        btn->setToolTip(QStringLiteral("%1 (%2)").arg(ext.actionTitle.isEmpty() ? ext.name : ext.actionTitle, ext.version));
 
         bool iconLoaded = false;
         if (!ext.actionIcon.isEmpty()) {
@@ -1119,12 +1245,12 @@ void BrowserWindow::rebuildExtensionsBar() {
         lay->addWidget(btn);
     }
 
-    auto *mgrBtn = new QPushButton(QStringLiteral("🧩"), m_extensionsBar);
-    mgrBtn->setObjectName(QStringLiteral("NavBtn"));
-    mgrBtn->setToolTip(QStringLiteral("Manage Extensions (Chrome .crx / Firefox .xpi / Unpacked)"));
+    auto *mgrBtn = new QPushButton(QStringLiteral("Extensions"), m_extensionsBar);
+    mgrBtn->setObjectName(QStringLiteral("ActionBtn"));
+    mgrBtn->setToolTip(QStringLiteral("Manage extensions"));
     mgrBtn->setCursor(Qt::PointingHandCursor);
     connect(mgrBtn, &QPushButton::clicked, this, [this]() {
-        openSettingsTab(6); // Extensions section in about:settings
+        openSettingsTab(6);
     });
     lay->addWidget(mgrBtn);
 }
@@ -1159,10 +1285,9 @@ void BrowserWindow::openExtensionPopup(const QString &extId, QWidget *anchor) {
 }
 
 void BrowserWindow::openSettingsTab(int sectionIndex) {
-    // Reuse existing about:settings tab if already open
     for (int i = 0; i < m_entries.size(); ++i) {
         if (m_entries[i].settingsPage) {
-            m_tabs->setCurrentIndex(i);
+            m_tabBar->setCurrentIndex(i);
             if (sectionIndex >= 0) {
                 m_entries[i].settingsPage->selectSection(sectionIndex);
             }
@@ -1170,7 +1295,8 @@ void BrowserWindow::openSettingsTab(int sectionIndex) {
         }
     }
 
-    auto *page = new SettingsPage(m_tabs);
+    auto *page = new SettingsPage(m_tabStack);
+    page->setDarkTheme(isDarkUiActive());
     if (sectionIndex >= 0) {
         page->selectSection(sectionIndex);
     }
@@ -1180,12 +1306,14 @@ void BrowserWindow::openSettingsTab(int sectionIndex) {
 
     TabEntry entry;
     entry.settingsPage = page;
+    entry.widget = page;
     entry.history.append(QUrl(QStringLiteral("about:settings")));
     entry.historyIndex = 0;
     m_entries.append(entry);
 
-    int idx = m_tabs->addTab(page, QStringLiteral("⚙ Settings"));
-    m_tabs->setCurrentIndex(idx);
+    m_tabStack->addWidget(page);
+    int idx = m_tabBar->addTab(hoodaAppIcon(m_privateMode), QStringLiteral("Settings"));
+    m_tabBar->setCurrentIndex(idx);
     m_urlBar->setText(QStringLiteral("about:settings"));
     updateSecurityAndBookmarkBadges(QUrl(QStringLiteral("about:settings")));
     updateNavigationState();
@@ -1208,16 +1336,21 @@ KHTMLPart *BrowserWindow::createTab(const QUrl &url) {
 
     TabEntry entry;
     entry.part = part;
+    entry.widget = part->widget();
     m_entries.append(entry);
 
-    int idx = m_tabs->addTab(part->widget(), QStringLiteral("New Tab"));
-    m_tabs->setCurrentIndex(idx);
+    m_tabStack->addWidget(part->widget());
+    const QIcon tabIcon(m_privateMode ? QStringLiteral(":/hooda/brand/icon-private-512.png")
+                                      : QStringLiteral(":/hooda/brand/icon-16.png"));
+    int idx = m_tabBar->addTab(tabIcon, m_privateMode ? QStringLiteral("Private tab") : QStringLiteral("New tab"));
+    m_tabBar->setCurrentIndex(idx);
 
     connect(part, &KParts::Part::setWindowCaption, this, [this, part](const QString &caption) {
-        int i = m_tabs->indexOf(part->widget());
+        int i = m_tabStack->indexOf(part->widget());
         if (i >= 0) {
-            m_tabs->setTabText(i, caption.isEmpty() ? QStringLiteral("Hooda") : caption.left(28));
-            if (i == m_tabs->currentIndex()) {
+            const QString clean = caption.isEmpty() ? QStringLiteral("New tab") : caption.left(28);
+            m_tabBar->setTabText(i, clean);
+            if (i == m_tabBar->currentIndex()) {
                 setWindowTitle(caption.isEmpty() ? QStringLiteral("Hooda") : caption + QStringLiteral(" — Hooda"));
             }
         }
@@ -1237,8 +1370,8 @@ KHTMLPart *BrowserWindow::createTab(const QUrl &url) {
             createTab(reqUrl);
             return;
         }
-        int i = m_tabs->indexOf(part->widget());
-        if (i >= 0 && i < m_entries.size()) {
+        int i = m_tabStack->indexOf(part->widget());
+        if (i >= 0 && i < m_entries.size() && !m_privateMode) {
             auto &e = m_entries[i];
             while (e.history.size() > e.historyIndex + 1) e.history.removeLast();
             e.history.append(reqUrl);
@@ -1267,7 +1400,11 @@ KHTMLPart *BrowserWindow::createTab(const QUrl &url) {
         }
         if (part == currentPart()) {
             if (actualUrl.isValid() && !actualUrl.isEmpty()) {
-                m_urlBar->setText(actualUrl.toString() == QLatin1String("about:blank") ? QString() : actualUrl.toString());
+                const QString s = actualUrl.toString();
+                const bool hideInternal = (s == QLatin1String("about:blank") ||
+                                           s == QLatin1String("about:hooda") ||
+                                           s == QLatin1String("about:private"));
+                m_urlBar->setText(hideInternal ? QString() : s);
                 updateSecurityAndBookmarkBadges(actualUrl);
             }
             statusBar()->showMessage(QStringLiteral("Done"));
@@ -1277,10 +1414,14 @@ KHTMLPart *BrowserWindow::createTab(const QUrl &url) {
 
     if (url.isValid() && !url.isEmpty()) {
         loadUrlInPart(part, url);
-        m_urlBar->setText(url.toString() == QLatin1String("about:blank") ? QString() : url.toString());
+        const QString s = url.toString();
+        const bool hideInternal = (s == QLatin1String("about:blank") ||
+                                   s == QLatin1String("about:hooda") ||
+                                   s == QLatin1String("about:private"));
+        m_urlBar->setText(hideInternal ? QString() : s);
         updateSecurityAndBookmarkBadges(url);
-        int i = m_tabs->indexOf(part->widget());
-        if (i >= 0 && i < m_entries.size()) {
+        int i = m_tabStack->indexOf(part->widget());
+        if (i >= 0 && i < m_entries.size() && !m_privateMode) {
             m_entries[i].history.append(url);
             m_entries[i].historyIndex = 0;
         }
@@ -1295,6 +1436,9 @@ void BrowserWindow::loadUrlInPart(KHTMLPart *part, const QUrl &url) {
     if (s == QLatin1String("about:hooda") || s == QLatin1String("about:neonexus")) {
         part->browserExtension()->setBrowserArguments(KParts::BrowserArguments());
         loadWelcomePage(part);
+    } else if (s == QLatin1String("about:private")) {
+        part->browserExtension()->setBrowserArguments(KParts::BrowserArguments());
+        loadPrivatePage(part);
     } else if (s == QLatin1String("about:blank")) {
         part->browserExtension()->setBrowserArguments(KParts::BrowserArguments());
         loadBlankPage(part);
@@ -1306,19 +1450,26 @@ void BrowserWindow::loadUrlInPart(KHTMLPart *part, const QUrl &url) {
 void BrowserWindow::loadWelcomePage(KHTMLPart *part) {
     if (!part) return;
     part->begin(QUrl(QStringLiteral("about:hooda")));
-    part->write(welcomeHtml());
+    part->write(newTabHtml());
+    part->end();
+}
+
+void BrowserWindow::loadPrivatePage(KHTMLPart *part) {
+    if (!part) return;
+    part->begin(QUrl(QStringLiteral("about:private")));
+    part->write(privateTabHtml());
     part->end();
 }
 
 void BrowserWindow::loadBlankPage(KHTMLPart *part) {
     if (!part) return;
     part->begin(QUrl(QStringLiteral("about:blank")));
-    part->write(QStringLiteral("<!DOCTYPE html><html><head><title>New Tab</title></head><body></body></html>"));
+    part->write(QStringLiteral("<!DOCTYPE html><html><head><title>New tab</title></head><body></body></html>"));
     part->end();
 }
 
 KHTMLPart *BrowserWindow::currentPart() const {
-    int idx = m_tabs ? m_tabs->currentIndex() : -1;
+    int idx = m_tabBar ? m_tabBar->currentIndex() : -1;
     if (idx >= 0 && idx < m_entries.size()) {
         return m_entries[idx].part;
     }
@@ -1336,7 +1487,6 @@ void BrowserWindow::navigateTo(const QString &input) {
 
     KHTMLPart *part = currentPart();
     if (!part) {
-        // Active tab is about:settings; open a web tab for the navigation
         createTab(url);
         return;
     }
@@ -1344,11 +1494,15 @@ void BrowserWindow::navigateTo(const QString &input) {
     part->browserExtension()->setBrowserArguments(KParts::BrowserArguments());
     loadUrlInPart(part, url);
 
-    m_urlBar->setText(url.toString() == QLatin1String("about:blank") ? QString() : url.toString());
+    const QString s = url.toString();
+    const bool hideInternal = (s == QLatin1String("about:blank") ||
+                               s == QLatin1String("about:hooda") ||
+                               s == QLatin1String("about:private"));
+    m_urlBar->setText(hideInternal ? QString() : s);
     updateSecurityAndBookmarkBadges(url);
 
-    int idx = m_tabs->currentIndex();
-    if (idx >= 0 && idx < m_entries.size()) {
+    int idx = m_tabBar->currentIndex();
+    if (idx >= 0 && idx < m_entries.size() && !m_privateMode) {
         auto &e = m_entries[idx];
         while (e.history.size() > e.historyIndex + 1) e.history.removeLast();
         e.history.append(url);
@@ -1364,6 +1518,7 @@ void BrowserWindow::onAddressEntered() { navigateTo(m_urlBar->text()); }
 
 void BrowserWindow::onTabChanged(int index) {
     if (index >= 0 && index < m_entries.size()) {
+        m_tabStack->setCurrentIndex(index);
         const auto &e = m_entries[index];
         QUrl url;
         if (e.settingsPage) {
@@ -1375,7 +1530,10 @@ void BrowserWindow::onTabChanged(int index) {
             url = e.part->url();
         }
         const QString txt = url.toString();
-        m_urlBar->setText(txt == QLatin1String("about:blank") ? QString() : txt);
+        const bool hideInternal = (txt == QLatin1String("about:blank") ||
+                                   txt == QLatin1String("about:hooda") ||
+                                   txt == QLatin1String("about:private"));
+        m_urlBar->setText(hideInternal ? QString() : txt);
         updateSecurityAndBookmarkBadges(url);
         updateSourceInspector();
     }
@@ -1386,7 +1544,10 @@ void BrowserWindow::onTabCloseRequested(int index) {
     if (m_entries.size() <= 1) return;
     if (index >= 0 && index < m_entries.size()) {
         auto entry = m_entries[index];
-        m_tabs->removeTab(index);
+        m_tabBar->removeTab(index);
+        if (entry.widget) {
+            m_tabStack->removeWidget(entry.widget);
+        }
         m_entries.removeAt(index);
         delete entry.part;
         delete entry.settingsPage;
@@ -1406,13 +1567,14 @@ void BrowserWindow::onStop() {
 }
 
 void BrowserWindow::onBack() {
-    int idx = m_tabs->currentIndex();
+    int idx = m_tabBar->currentIndex();
     if (idx < 0 || idx >= m_entries.size()) return;
     auto &e = m_entries[idx];
     if (e.part && e.historyIndex > 0) {
         e.historyIndex--;
         const QUrl url = e.history[e.historyIndex];
-        m_urlBar->setText(url.toString() == QLatin1String("about:blank") ? QString() : url.toString());
+        const QString s = url.toString();
+        m_urlBar->setText(s == QLatin1String("about:hooda") || s == QLatin1String("about:blank") ? QString() : s);
         updateSecurityAndBookmarkBadges(url);
         e.part->browserExtension()->setBrowserArguments(KParts::BrowserArguments());
         loadUrlInPart(e.part, url);
@@ -1421,13 +1583,14 @@ void BrowserWindow::onBack() {
 }
 
 void BrowserWindow::onForward() {
-    int idx = m_tabs->currentIndex();
+    int idx = m_tabBar->currentIndex();
     if (idx < 0 || idx >= m_entries.size()) return;
     auto &e = m_entries[idx];
     if (e.part && e.historyIndex + 1 < e.history.size()) {
         e.historyIndex++;
         const QUrl url = e.history[e.historyIndex];
-        m_urlBar->setText(url.toString() == QLatin1String("about:blank") ? QString() : url.toString());
+        const QString s = url.toString();
+        m_urlBar->setText(s == QLatin1String("about:hooda") || s == QLatin1String("about:blank") ? QString() : s);
         updateSecurityAndBookmarkBadges(url);
         e.part->browserExtension()->setBrowserArguments(KParts::BrowserArguments());
         loadUrlInPart(e.part, url);
@@ -1436,7 +1599,9 @@ void BrowserWindow::onForward() {
 }
 
 void BrowserWindow::onHome() {
-    const QUrl home = BrowserSettings::instance().resolvedHomeUrl();
+    const QUrl home = m_privateMode
+        ? QUrl(QStringLiteral("about:private"))
+        : BrowserSettings::instance().resolvedHomeUrl();
     navigateTo(home.toString());
 }
 
@@ -1487,7 +1652,7 @@ void BrowserWindow::onConsoleCommand() {
             return;
         }
     }
-    appendConsoleLine(QStringLiteral("warn"), QStringLiteral("NexusJS runtime unavailable for this tab."));
+    appendConsoleLine(QStringLiteral("warn"), QStringLiteral("JavaScript runtime unavailable for this tab."));
 }
 
 void BrowserWindow::appendConsoleLine(const QString &level, const QString &text) {
@@ -1514,22 +1679,26 @@ void BrowserWindow::applySettingsToTabs() {
 
 void BrowserWindow::updateUrlPlaceholder() {
     if (!m_urlBar) return;
-    const QString engine = BrowserSettings::instance().activeSearchEngineName();
-    m_urlBar->setPlaceholderText(QStringLiteral("Search with %1 or enter URL...").arg(engine));
+    m_urlBar->setPlaceholderText(QStringLiteral("Search or enter address"));
 }
 
+// Brand Guidelines Page 12: "Brand colours never signal security. Warnings, certificate errors
+// and permission prompts use standard red, amber and neutral, always with an icon and words."
 void BrowserWindow::updateSecurityAndBookmarkBadges(const QUrl &url) {
     if (m_protoBadge) {
         const QString scheme = url.scheme().toLower();
         if (scheme == QLatin1String("https")) {
             m_protoBadge->setText(QStringLiteral("🔒"));
-            m_protoBadge->setToolTip(QStringLiteral("Secure HTTPS connection"));
-        } else if (scheme == QLatin1String("about")) {
-            m_protoBadge->setText(QStringLiteral("⚡"));
-            m_protoBadge->setToolTip(QStringLiteral("Hooda internal page"));
+            m_protoBadge->setToolTip(QStringLiteral("Connection is secure (HTTPS)"));
+            m_protoBadge->setStyleSheet(QStringLiteral("color: #57534E;"));
+        } else if (scheme == QLatin1String("http")) {
+            m_protoBadge->setText(QStringLiteral("⚠ Not secure"));
+            m_protoBadge->setToolTip(QStringLiteral("Connection is not encrypted (HTTP)"));
+            m_protoBadge->setStyleSheet(QStringLiteral("color: #B45309; font-weight: 600;"));
         } else {
-            m_protoBadge->setText(QStringLiteral("🌐"));
-            m_protoBadge->setToolTip(url.scheme());
+            m_protoBadge->setText(QString());
+            m_protoBadge->setToolTip(QString());
+            m_protoBadge->setStyleSheet(QString());
         }
     }
     if (m_bookmarkBtn) {
@@ -1542,7 +1711,7 @@ void BrowserWindow::updateSecurityAndBookmarkBadges(const QUrl &url) {
 }
 
 void BrowserWindow::updateNavigationState() {
-    int idx = m_tabs->currentIndex();
+    int idx = m_tabBar->currentIndex();
     bool canBack = false, canFwd = false, isWeb = false;
     if (idx >= 0 && idx < m_entries.size()) {
         const auto &e = m_entries[idx];
@@ -1559,14 +1728,14 @@ void BrowserWindow::updateSourceInspector() {
     if (!m_devToolsDock->isVisible()) return;
     auto *p = currentPart();
     if (!p) {
-        m_sourceView->setPlainText(QStringLiteral("(Settings page — no HTML DOM)"));
+        m_sourceView->setPlainText(QStringLiteral("Settings page — no HTML source."));
         return;
     }
     DOM::HTMLDocument doc = p->htmlDocument();
     if (!doc.isNull() && !doc.documentElement().isNull()) {
         m_sourceView->setPlainText(p->documentSource());
     } else {
-        m_sourceView->setPlainText(QStringLiteral("(No document loaded)"));
+        m_sourceView->setPlainText(QStringLiteral("No document loaded."));
     }
 }
 

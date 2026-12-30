@@ -23,7 +23,7 @@ configure_file("${KHTML_SRC}/config-khtml.h.cmake" "${KHTML_BIN}/config-khtml.h"
 configure_file("${KHTML_SRC}/html/ksslconfig.h.cmake" "${KHTML_BIN}/ksslconfig.h")
 
 file(WRITE "${KHTML_BIN}/khtml_version.h"
-"#ifndef KHTML_VERSION_H\n#define KHTML_VERSION_H\n#define KHTML_VERSION_STRING \"0.1.0-neonexus\"\n#define KHTML_VERSION_MAJOR 0\n#define KHTML_VERSION_MINOR 1\n#define KHTML_VERSION_PATCH 0\n#endif\n")
+"#ifndef KHTML_VERSION_H\n#define KHTML_VERSION_H\n#define KHTML_VERSION_STRING \"0.3.0-hooda\"\n#define KHTML_VERSION_MAJOR 0\n#define KHTML_VERSION_MINOR 3\n#define KHTML_VERSION_PATCH 0\n#endif\n")
 
 # Gperf generated tables
 add_custom_command(

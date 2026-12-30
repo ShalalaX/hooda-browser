@@ -5,4 +5,21 @@
     <file alias="quirks.css">../src/css/quirks.css</file>
     <file alias="presentational.css">../src/css/presentational.css</file>
   </qresource>
+  <qresource prefix="/hooda/brand">
+    <file alias="icon-16.png">../logo/png/hooda-icon-rounded-16.png</file>
+    <file alias="icon-24.png">../logo/png/hooda-icon-rounded-24.png</file>
+    <file alias="icon-32.png">../logo/png/hooda-icon-rounded-32.png</file>
+    <file alias="icon-48.png">../logo/png/hooda-icon-rounded-48.png</file>
+    <file alias="icon-128.png">../logo/png/hooda-icon-rounded-128.png</file>
+    <file alias="icon-256.png">../logo/png/hooda-icon-rounded-256.png</file>
+    <file alias="icon-square-512.png">../logo/png/hooda-icon-512.png</file>
+    <file alias="icon-private-512.png">../logo/png/hooda-icon-private-512.png</file>
+    <file alias="wordmark-on-colour.png">../logo/png/hooda-wordmark-on-colour.png</file>
+    <file alias="wordmark-on-light.png">../logo/png/hooda-wordmark-on-light.png</file>
+    <file alias="wordmark-on-dark.png">../logo/png/hooda-wordmark-on-dark.png</file>
+    <file alias="logo-on-light.png">../logo/png/hooda-logo-on-light.png</file>
+    <file alias="logo-on-dark.png">../logo/png/hooda-logo-on-dark.png</file>
+    <file alias="portrait-teal-bandana.png">../logo/png/hooda-portrait-teal-bandana.png</file>
+    <file alias="portrait-lilac-bandana.png">../logo/png/hooda-portrait-lilac-bandana.png</file>
+  </qresource>
 </RCC>

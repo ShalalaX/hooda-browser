@@ -3,9 +3,9 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 BUILD_DIR="${ROOT_DIR}/build"
-STAGE_DIR="/tmp/neonexus_dmg_stage"
-APP_NAME="Neo Nexus.app"
-DMG_NAME="NeoNexus-0.2.0-arm64.dmg"
+STAGE_DIR="/tmp/hooda_dmg_stage"
+APP_NAME="Hooda.app"
+DMG_NAME="Hooda-0.3.0-arm64.dmg"
 DMG_PATH="${ROOT_DIR}/${DMG_NAME}"
 
 echo "==> Building ${APP_NAME}..."
@@ -34,7 +34,7 @@ echo "==> Creating ${DMG_NAME}..."
 ln -sfn /Applications "${STAGE_DIR}/Applications"
 rm -f "/tmp/${DMG_NAME}" "${DMG_PATH}"
 hdiutil create \
-    -volname "Neo Nexus" \
+    -volname "Hooda" \
     -srcfolder "${STAGE_DIR}" \
     -ov \
     -format UDZO \

@@ -27,6 +27,7 @@ if(APPLE)
         MACOSX_BUNDLE_SHORT_VERSION_STRING "0.3.0"
     )
 elseif(WIN32)
+    list(APPEND NEONEXUS_APP_SRCS hooda.rc)
     add_executable(neo-nexus WIN32 ${NEONEXUS_APP_SRCS})
     set_target_properties(neo-nexus PROPERTIES
         AUTOMOC ON

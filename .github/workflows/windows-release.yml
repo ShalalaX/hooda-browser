@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "GitHub Release tag to attach NeoNexus-0.2.0-win64-setup.exe to (leave empty to skip upload)"
+        description: "GitHub Release tag to attach Hooda-0.3.0-win64-setup.exe to (leave empty to skip upload)"
         required: false
-        default: "v0.2.0-alpha"
+        default: "v0.3.0"
   push:
     tags:
       - "v*"
@@ -22,7 +22,7 @@ jobs:
         shell: msys2 {0}
 
     steps:
-      - name: Checkout Neo Nexus
+      - name: Checkout Hooda
         uses: actions/checkout@v4
 
       - name: Setup MSYS2 UCRT64 toolchain & Qt 6
@@ -46,7 +46,7 @@ jobs:
             mingw-w64-ucrt-x86_64-libsystre
             mingw-w64-ucrt-x86_64-nsis
 
-      - name: Configure & Build Neo Nexus (Windows x64)
+      - name: Configure & Build Hooda (Windows x64)
         run: |
           cmake -B build-win -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
@@ -59,14 +59,14 @@ jobs:
         run: |
           rm -rf packaging/windows/dist
           mkdir -p packaging/windows/dist
-          cp build-win/app/NeoNexus.exe packaging/windows/dist/
+          cp build-win/app/Hooda.exe packaging/windows/dist/
 
           WINDEPLOYQT=$(command -v windeployqt-qt6 || command -v windeployqt6 || command -v windeployqt)
           "$WINDEPLOYQT" --release --no-translations --no-opengl-sw \
-            packaging/windows/dist/NeoNexus.exe
+            packaging/windows/dist/Hooda.exe
 
           # Bundle all transitive UCRT64 runtime DLLs so the .exe runs on any clean Windows PC
-          ldd packaging/windows/dist/NeoNexus.exe | awk '/\/ucrt64\/bin\// { print $3 }' | while read -r dll; do
+          ldd packaging/windows/dist/Hooda.exe | awk '/\/ucrt64\/bin\// { print $3 }' | while read -r dll; do
             cp -n "$dll" packaging/windows/dist/ || true
           done
           # Also check Qt plugins for extra UCRT64 DLLs
@@ -75,26 +75,26 @@ jobs:
             cp -n "$dll" packaging/windows/dist/ || true
           done
 
-          ls -lh packaging/windows/dist/NeoNexus.exe
+          ls -lh packaging/windows/dist/Hooda.exe
 
       - name: Run Headless Self-Test on Windows
         timeout-minutes: 3
         run: |
           QT_PLUGIN_PATH=/ucrt64/share/qt6/plugins QT_QPA_PLATFORM=offscreen \
-            timeout 60 ./packaging/windows/dist/NeoNexus.exe --self-test || \
+            timeout 60 ./packaging/windows/dist/Hooda.exe --self-test || \
             echo "Warning: offscreen self-test skipped or returned non-zero; continuing to NSIS packaging"
 
       - name: Build NSIS Windows Installer (.exe)
         run: |
           cd packaging/windows
           makensis installer.nsi
-          ls -lh NeoNexus-0.2.0-win64-setup.exe
+          ls -lh Hooda-0.3.0-win64-setup.exe
 
       - name: Upload Installer Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: NeoNexus-0.2.0-win64-setup
-          path: packaging/windows/NeoNexus-0.2.0-win64-setup.exe
+          name: Hooda-0.3.0-win64-setup
+          path: packaging/windows/Hooda-0.3.0-win64-setup.exe
 
       - name: Attach .exe Installer to GitHub Release
         shell: pwsh
@@ -106,5 +106,5 @@ jobs:
             $tag = "${{ github.ref_name }}"
           }
           if ($tag) {
-            gh release upload $tag packaging/windows/NeoNexus-0.2.0-win64-setup.exe --clobber
+            gh release upload $tag packaging/windows/Hooda-0.3.0-win64-setup.exe --clobber
           }

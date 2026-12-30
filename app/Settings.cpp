@@ -36,8 +36,8 @@ void BrowserSettings::syncEngineGlobals() {
 }
 
 void BrowserSettings::load() {
-    QSettings s(QStringLiteral("NeoNexus"), QStringLiteral("Browser"));
-    m_themeMode = static_cast<ThemeMode>(s.value(QStringLiteral("appearance/themeMode"), 0).toInt());
+    QSettings s(QStringLiteral("Hooda"), QStringLiteral("Browser"));
+    m_themeMode = static_cast<ThemeMode>(s.value(QStringLiteral("appearance/themeMode"), static_cast<int>(ThemeMode::Light)).toInt());
     m_showBookmarksBar = s.value(QStringLiteral("appearance/showBookmarksBar"), true).toBool();
     m_homePageMode = static_cast<PageMode>(s.value(QStringLiteral("startup/homePageMode"), 0).toInt());
     m_homePageCustomUrl = s.value(QStringLiteral("startup/homePageCustomUrl"), QStringLiteral("https://example.com")).toString();
@@ -75,7 +75,7 @@ void BrowserSettings::load() {
 }
 
 void BrowserSettings::save() {
-    QSettings s(QStringLiteral("NeoNexus"), QStringLiteral("Browser"));
+    QSettings s(QStringLiteral("Hooda"), QStringLiteral("Browser"));
     s.setValue(QStringLiteral("appearance/themeMode"), static_cast<int>(m_themeMode));
     s.setValue(QStringLiteral("appearance/showBookmarksBar"), m_showBookmarksBar);
     s.setValue(QStringLiteral("startup/homePageMode"), static_cast<int>(m_homePageMode));

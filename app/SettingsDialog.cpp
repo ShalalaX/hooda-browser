@@ -17,7 +17,7 @@
 namespace NeoNexus {
 
 SettingsDialog::SettingsDialog(QWidget *parent) : QDialog(parent) {
-    setWindowTitle(QStringLiteral("Hooda Settings"));
+    setWindowTitle(QStringLiteral("Hooda settings"));
     resize(520, 400);
 
     auto &cfg = BrowserSettings::instance();
@@ -30,30 +30,30 @@ SettingsDialog::SettingsDialog(QWidget *parent) : QDialog(parent) {
     auto *generalPage = new QWidget(this);
     auto *generalLay = new QVBoxLayout(generalPage);
 
-    auto *homeBox = new QGroupBox(QStringLiteral("Home Page & Startup"), generalPage);
+    auto *homeBox = new QGroupBox(QStringLiteral("Home page and startup"), generalPage);
     auto *homeForm = new QFormLayout(homeBox);
     m_homeMode = new QComboBox(homeBox);
-    m_homeMode->addItem(QStringLiteral("Hooda Dashboard"), static_cast<int>(BrowserSettings::PageMode::Welcome));
-    m_homeMode->addItem(QStringLiteral("Blank Page"), static_cast<int>(BrowserSettings::PageMode::Blank));
+    m_homeMode->addItem(QStringLiteral("Hooda new tab page"), static_cast<int>(BrowserSettings::PageMode::Welcome));
+    m_homeMode->addItem(QStringLiteral("Blank page"), static_cast<int>(BrowserSettings::PageMode::Blank));
     m_homeMode->addItem(QStringLiteral("Custom URL"), static_cast<int>(BrowserSettings::PageMode::Custom));
     m_homeMode->setCurrentIndex(static_cast<int>(cfg.homePageMode()));
     m_homeCustom = new QLineEdit(cfg.homePageCustomUrl(), homeBox);
     m_homeCustom->setPlaceholderText(QStringLiteral("https://example.com"));
-    homeForm->addRow(QStringLiteral("On Startup / Home:"), m_homeMode);
-    homeForm->addRow(QStringLiteral("Custom Home URL:"), m_homeCustom);
+    homeForm->addRow(QStringLiteral("On startup:"), m_homeMode);
+    homeForm->addRow(QStringLiteral("Custom home URL:"), m_homeCustom);
     generalLay->addWidget(homeBox);
 
-    auto *tabBox = new QGroupBox(QStringLiteral("New Tabs"), generalPage);
+    auto *tabBox = new QGroupBox(QStringLiteral("New tabs"), generalPage);
     auto *tabForm = new QFormLayout(tabBox);
     m_newTabMode = new QComboBox(tabBox);
-    m_newTabMode->addItem(QStringLiteral("Hooda Dashboard"), static_cast<int>(BrowserSettings::PageMode::Welcome));
-    m_newTabMode->addItem(QStringLiteral("Blank Page"), static_cast<int>(BrowserSettings::PageMode::Blank));
+    m_newTabMode->addItem(QStringLiteral("Hooda new tab page"), static_cast<int>(BrowserSettings::PageMode::Welcome));
+    m_newTabMode->addItem(QStringLiteral("Blank page"), static_cast<int>(BrowserSettings::PageMode::Blank));
     m_newTabMode->addItem(QStringLiteral("Custom URL"), static_cast<int>(BrowserSettings::PageMode::Custom));
     m_newTabMode->setCurrentIndex(static_cast<int>(cfg.newTabMode()));
     m_newTabCustom = new QLineEdit(cfg.newTabCustomUrl(), tabBox);
     m_newTabCustom->setPlaceholderText(QStringLiteral("https://example.com"));
-    tabForm->addRow(QStringLiteral("New Tab Opens:"), m_newTabMode);
-    tabForm->addRow(QStringLiteral("Custom New Tab URL:"), m_newTabCustom);
+    tabForm->addRow(QStringLiteral("New tab opens:"), m_newTabMode);
+    tabForm->addRow(QStringLiteral("Custom new tab URL:"), m_newTabCustom);
     generalLay->addWidget(tabBox);
     generalLay->addStretch();
     tabs->addTab(generalPage, QStringLiteral("General"));
@@ -61,7 +61,7 @@ SettingsDialog::SettingsDialog(QWidget *parent) : QDialog(parent) {
     // --- Search Tab ---
     auto *searchPage = new QWidget(this);
     auto *searchLay = new QVBoxLayout(searchPage);
-    auto *searchBox = new QGroupBox(QStringLiteral("Address Bar Search"), searchPage);
+    auto *searchBox = new QGroupBox(QStringLiteral("Address bar search"), searchPage);
     auto *searchForm = new QFormLayout(searchBox);
 
     m_searchEngine = new QComboBox(searchBox);
@@ -76,9 +76,9 @@ SettingsDialog::SettingsDialog(QWidget *parent) : QDialog(parent) {
     m_searchCustom = new QLineEdit(cfg.customSearchTemplate(), searchBox);
     m_searchCustom->setPlaceholderText(QStringLiteral("https://example.com/search?q=%s"));
 
-    searchForm->addRow(QStringLiteral("Default Search Engine:"), m_searchEngine);
-    searchForm->addRow(QStringLiteral("Custom Search URL (%s):"), m_searchCustom);
-    auto *hint = new QLabel(QStringLiteral("Typing keywords in the URL bar automatically searches using this engine.\nUse %s where the search query should be inserted."), searchBox);
+    searchForm->addRow(QStringLiteral("Default search engine:"), m_searchEngine);
+    searchForm->addRow(QStringLiteral("Custom search URL (%s):"), m_searchCustom);
+    auto *hint = new QLabel(QStringLiteral("Typing keywords in the address bar searches using this engine.\nUse %s where the search query should be inserted."), searchBox);
     hint->setWordWrap(true);
     searchForm->addRow(hint);
     searchLay->addWidget(searchBox);
@@ -88,12 +88,12 @@ SettingsDialog::SettingsDialog(QWidget *parent) : QDialog(parent) {
     // --- Content & Privacy Tab ---
     auto *contentPage = new QWidget(this);
     auto *contentLay = new QVBoxLayout(contentPage);
-    auto *engineBox = new QGroupBox(QStringLiteral("Web Engine"), contentPage);
+    auto *engineBox = new QGroupBox(QStringLiteral("Web engine"), contentPage);
     auto *engineForm = new QFormLayout(engineBox);
 
-    m_jsEnabled = new QCheckBox(QStringLiteral("Enable JavaScript (KJS)"), engineBox);
+    m_jsEnabled = new QCheckBox(QStringLiteral("Enable JavaScript"), engineBox);
     m_jsEnabled->setChecked(cfg.javascriptEnabled());
-    m_autoLoadImages = new QCheckBox(QStringLiteral("Automatically load images"), engineBox);
+    m_autoLoadImages = new QCheckBox(QStringLiteral("Load images automatically"), engineBox);
     m_autoLoadImages->setChecked(cfg.autoLoadImages());
     m_defaultZoom = new QSpinBox(engineBox);
     m_defaultZoom->setRange(50, 200);
@@ -103,20 +103,20 @@ SettingsDialog::SettingsDialog(QWidget *parent) : QDialog(parent) {
 
     engineForm->addRow(m_jsEnabled);
     engineForm->addRow(m_autoLoadImages);
-    engineForm->addRow(QStringLiteral("Default Page Zoom:"), m_defaultZoom);
+    engineForm->addRow(QStringLiteral("Default page zoom:"), m_defaultZoom);
     contentLay->addWidget(engineBox);
 
     auto *privBox = new QGroupBox(QStringLiteral("Privacy"), contentPage);
     auto *privLay = new QVBoxLayout(privBox);
-    auto *clearCookiesBtn = new QPushButton(QStringLiteral("Clear All Cookies"), privBox);
+    auto *clearCookiesBtn = new QPushButton(QStringLiteral("Clear cookies"), privBox);
     connect(clearCookiesBtn, &QPushButton::clicked, this, [this]() {
         BrowserSettings::instance().clearCookies();
-        QMessageBox::information(this, QStringLiteral("Hooda"), QStringLiteral("All session cookies have been cleared."));
+        QMessageBox::information(this, QStringLiteral("Hooda"), QStringLiteral("Session cookies have been cleared."));
     });
     privLay->addWidget(clearCookiesBtn, 0, Qt::AlignLeft);
     contentLay->addWidget(privBox);
     contentLay->addStretch();
-    tabs->addTab(contentPage, QStringLiteral("Content && Privacy"));
+    tabs->addTab(contentPage, QStringLiteral("Content and privacy"));
 
     // Dialog buttons
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);

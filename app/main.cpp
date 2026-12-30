@@ -639,10 +639,10 @@ body { margin: 0; padding: 0; background: #ffffff; }
         std::printf("PASS: Hooda WebExtensions Engine (MV3 manifest, CSS+JS injection, chrome/browser.storage, i18n, declarativeNetRequest blocking)\n");
     }
 
-    // 8. Verify about:settings tab opens cleanly (including Extensions section)
-    win.openSettingsTab(6);
+    // 8. Verify about:settings tab opens cleanly (including About Hooda portrait & Extensions section)
+    win.openSettingsTab(7);
     app.processEvents();
-    std::printf("PASS: Modern in-tab Settings page (about:settings + Extensions Manager) initialized cleanly\n");
+    std::printf("PASS: Modern in-tab Settings page (about:settings + About Hooda + Extensions) initialized cleanly\n");
 
     if (!renderOutPath.isEmpty()) {
         QPixmap pm = win.grab();
@@ -657,11 +657,15 @@ int main(int argc, char *argv[]) {
     QApplication app(argc, argv);
     QApplication::setApplicationName(QStringLiteral("Hooda"));
     QApplication::setApplicationVersion(QStringLiteral("0.3.0"));
+    QApplication::setWindowIcon(NeoNexus::BrowserWindow::hoodaAppIcon(false));
 
     QCommandLineParser parser;
-    parser.setApplicationDescription(QStringLiteral("Hooda Browser — Independent C++17 Web Browser Engine (KHTML + Qt 6 + QuickJS-ng)"));
+    parser.setApplicationDescription(QStringLiteral("Hooda — Independent C++17 web browser (KHTML + Qt 6 + QuickJS-ng)"));
     parser.addHelpOption();
     parser.addVersionOption();
+    QCommandLineOption privateOpt(QStringLiteral("private"),
+                                  QStringLiteral("Open Hooda in a private window"));
+    parser.addOption(privateOpt);
     QCommandLineOption selfTestOpt(QStringLiteral("self-test"),
                                    QStringLiteral("Run NexusJS ES2023+, form input, and settings self-test"));
     parser.addOption(selfTestOpt);
@@ -685,7 +689,8 @@ int main(int argc, char *argv[]) {
     if (!args.isEmpty()) {
         initialUrl = NeoNexus::BrowserSettings::instance().resolveAddressInput(args.first());
     }
-    NeoNexus::BrowserWindow window(initialUrl);
+    const bool isPrivate = parser.isSet(privateOpt);
+    NeoNexus::BrowserWindow window(initialUrl, isPrivate);
 
     const bool wantPagePng = parser.isSet(renderOut);
     const bool wantWinPng = parser.isSet(renderWinOut);

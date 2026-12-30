@@ -1902,65 +1902,32 @@ void KHTMLPart::htmlError(int errorCode, const QString &text, const QUrl &reqUrl
     protocol = reqUrl.scheme();
     datetime = QDateTime::currentDateTime().toString(Qt::ISODate);
 
-    QString filename(QStandardPaths::locate(QStandardPaths::GenericDataLocation, "kf5/khtml/error.html"));
-    QFile file(filename);
-    bool isOpened = !filename.isEmpty() && file.open(QIODevice::ReadOnly);
-    QString html = isOpened
-        ? QString(QLatin1String(file.readAll()))
-        : QStringLiteral("<!DOCTYPE html><html dir=\"DIRECTION\"><head><meta charset=\"utf-8\"><title>TITLE</title>"
-                         "<style>body{font-family:-apple-system,sans-serif;max-width:720px;margin:40px auto;padding:24px;"
-                         "background:#0f172a;color:#e2e8f0}h1{color:#f87171}a{color:#38bdf8}</style>"
-                         "</head><body>TEXT</body></html>");
+    const QString displayHost = reqUrl.host().isEmpty() ? reqUrl.toDisplayString() : reqUrl.host();
+    const QString safeHost = displayHost.toHtmlEscaped();
+    const QString safeHref = reqUrl.toString().toHtmlEscaped();
+    const QString safeDetail = (text.isEmpty() ? errorName : text).toHtmlEscaped();
 
-    html.replace(QLatin1String("TITLE"), i18n("Error: %1 - %2", errorName, url));
-    html.replace(QLatin1String("DIRECTION"), QApplication::isRightToLeft() ? "rtl" : "ltr");
-    html.replace(QLatin1String("ICON_PATH"), QUrl::fromLocalFile(KIconLoader::global()->iconPath("dialog-warning", -KIconLoader::SizeHuge)).url());
-
-    QString doc = QLatin1String("<h1>");
-    doc += i18n("The requested operation could not be completed");
-    doc += QLatin1String("</h1><h2>");
-    doc += errorName;
-    doc += QLatin1String("</h2>");
-    if (!techName.isNull()) {
-        doc += QLatin1String("<h2>");
-        doc += i18n("Technical Reason: ");
-        doc += techName;
-        doc += QLatin1String("</h2>");
-    }
-    doc += QLatin1String("<br clear=\"all\">");
-    doc += QLatin1String("<h3>");
-    doc += i18n("Details of the Request:");
-    doc += QLatin1String("</h3><ul><li>");
-    doc += i18n("URL: %1",  url);
-    doc += QLatin1String("</li><li>");
-    if (!protocol.isNull()) {
-        doc += i18n("Protocol: %1", protocol);
-        doc += QLatin1String("</li><li>");
-    }
-    doc += i18n("Date and Time: %1",  datetime);
-    doc += QLatin1String("</li><li>");
-    doc += i18n("Additional Information: %1",  text);
-    doc += QLatin1String("</li></ul><h3>");
-    doc += i18n("Description:");
-    doc += QLatin1String("</h3><p>");
-    doc += description;
-    doc += QLatin1String("</p>");
-    if (causes.count()) {
-        doc += QLatin1String("<h3>");
-        doc += i18n("Possible Causes:");
-        doc += QLatin1String("</h3><ul><li>");
-        doc += causes.join("</li><li>");
-        doc += QLatin1String("</li></ul>");
-    }
-    if (solutions.count()) {
-        doc += QLatin1String("<h3>");
-        doc += i18n("Possible Solutions:");
-        doc += QLatin1String("</h3><ul><li>");
-        doc += solutions.join("</li><li>");
-        doc += QLatin1String("</li></ul>");
-    }
-
-    html.replace(QLatin1String("TEXT"), doc);
+    const QString html = QStringLiteral(
+        "<!DOCTYPE html><html dir=\"%1\"><head><meta charset=\"utf-8\">"
+        "<title>Page not loaded</title>"
+        "<style>"
+        "body{margin:0;padding:64px 48px;background:#FFFFFF;color:#1B1513;"
+        "font-family:'Figtree',-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;line-height:1.55;}"
+        ".wrap{max-width:560px;}"
+        "h1{margin:0 0 12px 0;font-family:'Outfit',-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;"
+        "font-size:28px;font-weight:600;color:#1B1513;}"
+        "p{margin:0 0 22px 0;font-size:17px;color:#1B1513;}"
+        ".detail{margin:0 0 24px 0;font-size:13px;color:#57534E;}"
+        ".btn{display:inline-block;padding:11px 22px;background:#1B1513;color:#FFFFFF;"
+        "text-decoration:none;border-radius:10px;font-size:15px;font-weight:600;}"
+        "</style></head><body><div class=\"wrap\">"
+        "<h1>This page didn&#39;t load</h1>"
+        "<p>%2 didn&#39;t respond. Check your connection, or try again in a minute.</p>"
+        "<div class=\"detail\">%3</div>"
+        "<a class=\"btn\" href=\"%4\">Try again</a>"
+        "</div></body></html>"
+    ).arg(QApplication::isRightToLeft() ? QStringLiteral("rtl") : QStringLiteral("ltr"),
+          safeHost, safeDetail, safeHref);
 
     write(html);
     end();

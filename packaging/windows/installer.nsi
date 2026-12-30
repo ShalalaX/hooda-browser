@@ -1,19 +1,21 @@
-; Neo Nexus Windows x64 Installer Script (NSIS)
+; Hooda Windows x64 Installer Script (NSIS)
 !include "MUI2.nsh"
 
-!define APP_NAME "Neo Nexus"
-!define APP_VERSION "0.2.0-alpha"
-!define APP_PUBLISHER "Neo Nexus Contributors"
-!define APP_EXE "NeoNexus.exe"
-!define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\NeoNexus"
+!define APP_NAME "Hooda"
+!define APP_VERSION "0.3.0"
+!define APP_PUBLISHER "Hooda Contributors"
+!define APP_EXE "Hooda.exe"
+!define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\Hooda"
 
 Name "${APP_NAME} ${APP_VERSION}"
-OutFile "NeoNexus-0.2.0-win64-setup.exe"
-InstallDir "$PROGRAMFILES64\Neo Nexus"
+OutFile "Hooda-0.3.0-win64-setup.exe"
+InstallDir "$PROGRAMFILES64\Hooda"
 InstallDirRegKey HKLM "${UNINST_KEY}" "InstallLocation"
 RequestExecutionLevel admin
 SetCompressor /SOLID lzma
 
+!define MUI_ICON "..\..\logo\hooda.ico"
+!define MUI_UNICON "..\..\logo\hooda.ico"
 !define MUI_ABORTWARNING
 !define MUI_FINISHPAGE_RUN "$INSTDIR\${APP_EXE}"
 !define MUI_FINISHPAGE_RUN_TEXT "Launch ${APP_NAME}"
@@ -28,7 +30,7 @@ SetCompressor /SOLID lzma
 
 !insertmacro MUI_LANGUAGE "English"
 
-Section "Neo Nexus Browser" SecMain
+Section "Hooda" SecMain
     SectionIn RO
     SetOutPath "$INSTDIR"
     File /r "dist\*.*"
