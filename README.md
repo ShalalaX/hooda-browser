@@ -17,8 +17,10 @@ Named after Shannon, a dog better known at home as Hooda. Her silhouette is the 
 - **Hooda Brand & Interface (`app/`)**:
   - Top **Bandana teal (`#12A5A1`)** tab strip, **Blaze white (`#FFFFFF`)** active tab & toolbar, **Sand (`#F4EDE4`)** omnibox, and **Mask (`#1B1513`)** dark theme.
   - **New tab page (`about:hooda`)** with drawn wordmark, search bar, and Shannon's silhouette rising from the bottom-right edge.
-  - **Private windows (`File → New private window` / `--private` / `about:private`)** in warm black (`#1B1513`) with Shannon's fawn-coat icon.
-  - **In-tab Settings (`about:settings`)** with Appearance, Home and new tabs, Search engine, Engine and JavaScript, Privacy and data, Bookmarks, **Extensions**, and **About Hooda**.
+  - **Private windows (`File → New private window` / `--private` / `about:private`)** in warm black (`#1B1513`) with Shannon's fawn-coat icon, an isolated ephemeral network manager & in-memory cookie jar, in-memory `localStorage`, and private tabs hidden from extensions.
+  - **GPU hardware acceleration (`app/GpuAccel.*`)** supporting **AMD**, **Intel**, **NVIDIA**, and **Apple** GPUs via Qt 6 OpenGL viewports with automatic fallback to Qt's native CPU rasterizer when unavailable.
+  - **In-tab Settings (`about:settings`)** with Appearance, Home and new tabs, Search engine, Engine and JavaScript (including GPU hardware acceleration), Privacy and data, Bookmarks, **Extensions**, **Developer**, and **About Hooda** (with GitHub Releases update checking).
+  - **Security hardening**: Same-Origin Policy & CORS enforcement for `fetch()`/`XMLHttpRequest`, forbidden request header filtering, `Set-Cookie` stripping, HSTS (`setStrictTransportSecurityEnabled`), `KUrlAuthorized` remote-to-local blocking, isolated QuickJS contexts for extension content scripts, HTTPS-only trusted store extension installs with pre-install permission review, and ZIP bomb extraction limits.
   - **Developer tools** drawer (`Ctrl+Alt+I` / `Cmd+Option+I`) with live ES2023+ Console REPL and Page source viewer.
 - **Modern CSS Layout & Visual Rendering (`src/css/`, `src/rendering/`)**:
   - **CSS Custom Properties** (`--var`, nested `var(--name, fallback)`, cycle guards, `getComputedStyle`).
@@ -89,9 +91,15 @@ ninja -C build neo-nexus
 # Run automated self-test
 QT_QPA_PLATFORM=offscreen "./build/app/Hooda.app/Contents/MacOS/Hooda" --self-test
 
-# Build standalone signed Hooda-0.3.0-arm64.dmg
+# Build standalone ad-hoc signed Hooda-0.3.0-arm64.dmg (not Apple-notarized)
 ./scripts/package_dmg.sh
 ```
+
+## Release Signing & Checksums
+
+- **Windows (`Hooda-0.3.0-win64-setup.exe`)**: currently **unsigned** (Windows SmartScreen may display an unknown-publisher warning until a code-signing certificate is added).
+- **macOS (`Hooda-0.3.0-arm64.dmg`)**: **ad-hoc signed only** (not notarized with an Apple Developer ID; right-click → Open on first launch if Gatekeeper prompts).
+- **SHA-256 verification**: each release publishes `SHA256SUMS-win64.txt` and `SHA256SUMS-macos-arm64.txt` alongside the installers so downloads can be verified before running (`certutil -hashfile Hooda-0.3.0-win64-setup.exe SHA256` on Windows or `shasum -a 256 -c SHA256SUMS-macos-arm64.txt` on macOS).
 
 ---
 

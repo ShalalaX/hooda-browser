@@ -94,9 +94,13 @@ DOMString HTMLDocumentImpl::lastModified() const
 
 DOMString HTMLDocumentImpl::cookie() const
 {
-    WId windowId = 0;
     KHTMLView *v = view();
+    if (v && v->part() && v->part()->isPrivateBrowsing()) {
+        return DOMString(org::kde::KCookieServer::findDOMCookiesForManager(
+            v->part()->networkAccessManager(), URL().url()));
+    }
 
+    WId windowId = 0;
     if (v && v->topLevelWidget()) {
         windowId = v->topLevelWidget()->winId();
     }
@@ -114,16 +118,22 @@ DOMString HTMLDocumentImpl::cookie() const
 
 void HTMLDocumentImpl::setCookie(const DOMString &value)
 {
-    WId windowId = 0;
     KHTMLView *v = view();
+    QByteArray fake_header("Set-Cookie: ");
+    fake_header.append(value.string().toLatin1().constData());
+    fake_header.append("\n");
 
+    if (v && v->part() && v->part()->isPrivateBrowsing()) {
+        org::kde::KCookieServer::addCookiesForManager(
+            v->part()->networkAccessManager(), URL().url(), fake_header);
+        return;
+    }
+
+    WId windowId = 0;
     if (v && v->topLevelWidget()) {
         windowId = v->topLevelWidget()->winId();
     }
 
-    QByteArray fake_header("Set-Cookie: ");
-    fake_header.append(value.string().toLatin1().constData());
-    fake_header.append("\n");
     // Note that kded modules are autoloaded so we don't need to call loadModule ourselves.
     org::kde::KCookieServer kcookiejar("org.kde.kded5", "/modules/kcookiejar", QDBusConnection::sessionBus());
     // Can't use kcookiejar.addCookies because then we can't pass NoBlock...

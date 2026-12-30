@@ -1,4 +1,5 @@
 #include "SettingsPage.h"
+#include "GpuAccel.h"
 #include "Settings.h"
 
 #include <ExtensionManager.h>
@@ -20,6 +21,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
+#include <QMessageBox>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QNetworkRequest>
@@ -314,11 +316,27 @@ QWidget *SettingsPage::buildEngineSection() {
     qobject_cast<QVBoxLayout *>(jsCard->layout())->addLayout(form);
     lay->addWidget(jsCard);
 
+    auto *gpuCard = makeCard(
+        w, QStringLiteral("Hardware GPU acceleration"),
+        QStringLiteral("Accelerates page painting and scrolling on AMD, Intel, NVIDIA, and Apple GPUs. Falls back automatically if a hardware GPU isn't available."));
+    auto *gpuLay = qobject_cast<QVBoxLayout *>(gpuCard->layout());
+    m_hwAccelCheck = new QCheckBox(QStringLiteral("Use GPU hardware acceleration when available (restarts on next launch)"), gpuCard);
+    gpuLay->addWidget(m_hwAccelCheck);
+    const auto &gpu = Hooda::GpuAccel::currentInfo();
+    m_gpuStatusLabel = new QLabel(
+        QStringLiteral("Graphics status: %1").arg(gpu.statusSummary.isEmpty() ? QStringLiteral("CPU rasterizer") : gpu.statusSummary),
+        gpuCard);
+    m_gpuStatusLabel->setObjectName(QStringLiteral("CardSubtitle"));
+    m_gpuStatusLabel->setWordWrap(true);
+    gpuLay->addWidget(m_gpuStatusLabel);
+    lay->addWidget(gpuCard);
+
     lay->addStretch();
 
     connect(m_jsEngineCombo, &QComboBox::currentIndexChanged, this, &SettingsPage::saveAndNotify);
     connect(m_jsEnabledCheck, &QCheckBox::toggled, this, &SettingsPage::saveAndNotify);
     connect(m_autoImagesCheck, &QCheckBox::toggled, this, &SettingsPage::saveAndNotify);
+    connect(m_hwAccelCheck, &QCheckBox::toggled, this, &SettingsPage::saveAndNotify);
     return w;
 }
 
@@ -419,7 +437,7 @@ QWidget *SettingsPage::buildExtensionsSection() {
     // 1. Firefox Add-ons & Chrome Web Store installer card
     auto *storeCard = makeCard(
         w, QStringLiteral("Install from Firefox Add-ons or Chrome Web Store"),
-        QStringLiteral("Search Firefox Add-ons directly, or paste any Firefox Add-ons URL, Chrome Web Store URL, or direct .xpi/.crx link."));
+        QStringLiteral("Search Firefox Add-ons directly, or paste an HTTPS Firefox Add-ons or Chrome Web Store URL. You'll review requested permissions before anything installs."));
 
     auto *searchRow = new QHBoxLayout();
     m_storeSearchInput = new QLineEdit(storeCard);
@@ -450,7 +468,7 @@ QWidget *SettingsPage::buildExtensionsSection() {
 
     auto *urlRow = new QHBoxLayout();
     m_extUrlInput = new QLineEdit(storeCard);
-    m_extUrlInput->setPlaceholderText(QStringLiteral("Paste Firefox Add-ons, Chrome Web Store, or .xpi/.crx URL..."));
+    m_extUrlInput->setPlaceholderText(QStringLiteral("Paste HTTPS Firefox Add-ons or Chrome Web Store URL (or 32-char Chrome ID)..."));
     auto *installUrlBtn = new QPushButton(QStringLiteral("Install from URL"), storeCard);
     urlRow->addWidget(m_extUrlInput, 1);
     urlRow->addWidget(installUrlBtn);
@@ -578,7 +596,21 @@ QWidget *SettingsPage::buildExtensionsSection() {
             this, QStringLiteral("Install extension package"), QString(),
             QStringLiteral("WebExtensions (*.zip *.xpi *.crx);;All files (*)"));
         if (pkg.isEmpty()) return;
+        Hooda::ExtensionInfo preview;
         QString err;
+        if (!Hooda::ExtensionManager::instance().inspectPackage(pkg, preview, &err)) {
+            m_extensionsStatus->setText(QStringLiteral("Could not inspect package: %1").arg(err));
+            return;
+        }
+        const QString summary = Hooda::ExtensionManager::formatPermissionSummary(preview, QStringLiteral("Local file"));
+        const auto ans = QMessageBox::question(
+            this, QStringLiteral("Install extension"),
+            summary + QStringLiteral("\n\nInstall this extension in Hooda?"),
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+        if (ans != QMessageBox::Yes) {
+            m_extensionsStatus->setText(QStringLiteral("Extension install cancelled."));
+            return;
+        }
         const QString id = Hooda::ExtensionManager::instance().installFromPackage(pkg, &err);
         if (id.isEmpty()) {
             m_extensionsStatus->setText(QStringLiteral("Could not install extension: %1").arg(err));
@@ -963,6 +995,9 @@ void SettingsPage::syncFromSettings() {
     m_jsEngineCombo->setCurrentIndex(static_cast<int>(cfg.jsEngine()));
     m_jsEnabledCheck->setChecked(cfg.javascriptEnabled());
     m_autoImagesCheck->setChecked(cfg.autoLoadImages());
+    if (m_hwAccelCheck) {
+        m_hwAccelCheck->setChecked(cfg.hardwareAcceleration());
+    }
 
     updateConditionalFields();
     m_loading = false;
@@ -998,6 +1033,9 @@ void SettingsPage::saveAndNotify() {
     cfg.setJsEngine(static_cast<BrowserSettings::JsEngine>(m_jsEngineCombo->currentData().toInt()));
     cfg.setJavascriptEnabled(m_jsEnabledCheck->isChecked());
     cfg.setAutoLoadImages(m_autoImagesCheck->isChecked());
+    if (m_hwAccelCheck) {
+        cfg.setHardwareAcceleration(m_hwAccelCheck->isChecked());
+    }
 
     cfg.save();
     updateConditionalFields();

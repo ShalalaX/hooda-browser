@@ -35,6 +35,7 @@
 
 #include <QAction>
 #include <QDate>
+#include <QNetworkAccessManager>
 #include <QPointer>
 #include <QMap>
 #include <QTimer>
@@ -67,6 +68,7 @@ class KJavaAppletContext;
 class KJSErrorDlg;
 class KToggleAction;
 class KHTMLViewBar;
+class QNetworkAccessManager;
 
 namespace KIO
 {
@@ -161,6 +163,9 @@ public:
         m_submitForm = nullptr;
         m_delayRedirect = 0;
         m_autoDetectLanguage = KEncodingProber::Universal;
+        m_privateBrowsing = false;
+        m_privateNam = nullptr;
+        m_ownsPrivateNam = false;
 
         // inherit settings from parent
         if (parent && parent->inherits("KHTMLPart")) {
@@ -185,6 +190,8 @@ public:
                 m_autoDetectLanguage = part->d->m_autoDetectLanguage;
                 m_encoding = part->d->m_encoding;
                 m_haveEncoding = part->d->m_haveEncoding;
+                m_privateBrowsing = part->d->m_privateBrowsing;
+                m_privateNam = part->d->m_privateNam;
             }
         }
 
@@ -248,6 +255,9 @@ public:
     bool m_bOpenMiddleClick;
     bool m_bJScriptEnabled;
     bool m_bJScriptDebugEnabled;
+    bool m_privateBrowsing;
+    bool m_ownsPrivateNam;
+    QPointer<QNetworkAccessManager> m_privateNam;
     bool m_bJavaEnabled;
     bool m_bPluginsEnabled;
     bool m_bJScriptForce;

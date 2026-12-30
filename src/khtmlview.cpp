@@ -448,6 +448,7 @@ public:
     QTimer *m_mouseScrollTimer;
     QWidget *m_mouseScrollIndicator;
     QPointer<QWidget> m_mouseEventsTarget;
+    QPointer<QWidget> m_gpuOverlay;
     QStack<QRegion> *m_clipHolder;
     KHTMLView *view;
 };
@@ -861,6 +862,11 @@ void KHTMLView::revertTransforms(int &x, int &y) const
 void KHTMLView::resizeEvent(QResizeEvent * /*e*/)
 {
     updateScrollBars();
+    if (d->m_gpuOverlay && viewport()) {
+        d->m_gpuOverlay->setGeometry(viewport()->rect());
+        d->m_gpuOverlay->raise();
+        d->m_gpuOverlay->update();
+    }
 
     // If we didn't load anything, make white area as big as the view
     if (!m_part->xmlDocImpl()) {
@@ -893,9 +899,33 @@ void KHTMLView::resizeEvent(QResizeEvent * /*e*/)
     }
 }
 
+void KHTMLView::setGpuOverlay(QWidget *overlay)
+{
+    d->m_gpuOverlay = overlay;
+    if (d->m_gpuOverlay && viewport()) {
+        d->m_gpuOverlay->setGeometry(viewport()->rect());
+        d->m_gpuOverlay->raise();
+        d->m_gpuOverlay->show();
+        d->m_gpuOverlay->update();
+    }
+}
+
 void KHTMLView::paintEvent(QPaintEvent *e)
 {
-    QRect r = e->rect();
+    if (d->m_gpuOverlay && d->m_gpuOverlay->isVisible()) {
+        d->m_gpuOverlay->update();
+        return;
+    }
+    QPainter p(widget());
+    paintToPainter(&p, e->rect());
+}
+
+void KHTMLView::paintToPainter(QPainter *painter, const QRect &viewportRect)
+{
+    if (!painter) {
+        return;
+    }
+    QRect r = viewportRect;
     QRect v(contentsX(), contentsY(), visibleWidth(), visibleHeight());
     QPoint off(contentsX(), contentsY());
     r.translate(off);
@@ -904,7 +934,8 @@ void KHTMLView::paintEvent(QPaintEvent *e)
         return;
     }
 
-    QPainter p(widget());
+    QPainter &p = *painter;
+    p.save();
     p.translate(-off);
 
     if (d->haveZoom()) {
@@ -925,6 +956,7 @@ void KHTMLView::paintEvent(QPaintEvent *e)
 
     if (!m_part || !m_part->xmlDocImpl() || !m_part->xmlDocImpl()->renderer()) {
         p.fillRect(ex, ey, ew, eh, palette().brush(QPalette::Active, QPalette::Base));
+        p.restore();
         return;
     } else if (d->complete && static_cast<RenderCanvas *>(m_part->xmlDocImpl()->renderer())->needsLayout()) {
         // an external update request happens while we have a layout scheduled
@@ -936,6 +968,7 @@ void KHTMLView::paintEvent(QPaintEvent *e)
 
     if (d->painting) {
         // qCDebug(KHTML_LOG) << "WARNING: paintEvent reentered! ";
+        p.restore();
         return;
     }
     d->painting = true;
@@ -966,6 +999,7 @@ void KHTMLView::paintEvent(QPaintEvent *e)
     d->firstRepaintPending = false;
 #endif
     d->painting = false;
+    p.restore();
 }
 
 void KHTMLView::setMarginWidth(int w)
@@ -3939,6 +3973,9 @@ void KHTMLView::scrollContentsBy(int dx, int dy)
     } else {
         d->contentsX -= dx;
         d->contentsY -= dy;
+    }
+    if (d->m_gpuOverlay && d->m_gpuOverlay->isVisible()) {
+        d->m_gpuOverlay->update();
     }
     if (widget()->pos() != QPoint(0, 0)) {
         // qCDebug(KHTML_LOG) << "Static widget wasn't positioned at (0,0). This should NOT happen. Please report this event to developers.";

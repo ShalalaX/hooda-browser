@@ -1,0 +1,45 @@
+name: Security Sanitizers (ASan + UBSan) & Parser Fuzz
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  asan-ubsan-linux:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Hooda
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Qt 6 base & build prerequisites (zero qtwebengine)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build perl gperf \
+            qt6-base-dev libqt6core5compat6-dev libgl1-mesa-dev \
+            libpng-dev libjpeg-dev libgif-dev zlib1g-dev libssl-dev
+
+      - name: Configure & Build Hooda with ASan + UBSan
+        run: |
+          cmake -B build-asan -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_C_FLAGS="-O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=address" \
+            -DCMAKE_CXX_FLAGS="-O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=address" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+          cmake --build build-asan --target neo-nexus -j"$(nproc)"
+
+      - name: Run Self-Test & Parser/ZIP Fuzz Smoke Suite under ASan + UBSan
+        env:
+          QT_QPA_PLATFORM: offscreen
+          ASAN_OPTIONS: "detect_leaks=0:halt_on_error=1:abort_on_error=1"
+          UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=0"
+        run: |
+          ./build-asan/app/hooda --self-test
+          ./build-asan/app/hooda --fuzz-smoke

@@ -7,6 +7,7 @@
 #include <QHash>
 #include <QMimeDatabase>
 #include <QNetworkAccessManager>
+#include <QNetworkCookieJar>
 #include <QNetworkReply>
 #include <QNetworkRequest>
 #include <QSslCertificate>
@@ -63,12 +64,51 @@ SslHostInfo TransferJob::sslInfoForHost(const QString &host) {
     return sslHostCache().value(host.trimmed().toLower());
 }
 
+static QHash<quintptr, QPointer<QNetworkAccessManager>> &privateWindowManagers() {
+    static QHash<quintptr, QPointer<QNetworkAccessManager>> s_map;
+    return s_map;
+}
+
 QNetworkAccessManager *TransferJob::networkManager() {
     static QNetworkAccessManager *s_nam = nullptr;
     if (!s_nam) {
         s_nam = new QNetworkAccessManager();
+        s_nam->setStrictTransportSecurityEnabled(true);
     }
     return s_nam;
+}
+
+QNetworkAccessManager *TransferJob::createPrivateNetworkManager(QObject *parent) {
+    auto *nam = new QNetworkAccessManager(parent);
+    nam->setCookieJar(new QNetworkCookieJar(nam));
+    nam->setStrictTransportSecurityEnabled(true);
+    return nam;
+}
+
+void TransferJob::registerPrivateWindow(quintptr winId, QNetworkAccessManager *nam) {
+    if (winId != 0 && nam) {
+        privateWindowManagers().insert(winId, nam);
+    }
+}
+
+void TransferJob::unregisterPrivateWindow(quintptr winId) {
+    if (winId != 0) {
+        privateWindowManagers().remove(winId);
+    }
+}
+
+QNetworkAccessManager *TransferJob::networkManagerForWindow(quintptr winId) {
+    if (winId != 0) {
+        auto it = privateWindowManagers().constFind(winId);
+        if (it != privateWindowManagers().cend() && !it.value().isNull()) {
+            return it.value().data();
+        }
+    }
+    return networkManager();
+}
+
+void TransferJob::setNetworkManager(QNetworkAccessManager *nam) {
+    m_customNam = nam;
 }
 
 TransferJob::TransferJob(const QUrl &url, const QByteArray &postData, bool isPost, QObject *parent)
@@ -206,7 +246,7 @@ void TransferJob::beginRequest() {
         req.setHeader(QNetworkRequest::ContentTypeHeader, ct);
     }
 
-    QNetworkAccessManager *nam = networkManager();
+    QNetworkAccessManager *nam = m_customNam ? m_customNam.data() : networkManager();
     if (m_isPost) {
         m_reply = nam->post(req, m_postData);
     } else {

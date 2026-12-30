@@ -1286,6 +1286,9 @@ void Loader::scheduleRequest(Request *req)
         job->addMetaData("referrer",  req->m_docLoader->doc()->URL().url());
         KHTMLPart *part = req->m_docLoader->part();
         if (part) {
+            if (part->isPrivateBrowsing()) {
+                job->setNetworkManager(part->networkAccessManager());
+            }
             job->addMetaData("cross-domain", part->toplevelURL().url());
             if (part->widget()) {
                 KJobWidgets::setWindow(job, part->widget()->topLevelWidget());

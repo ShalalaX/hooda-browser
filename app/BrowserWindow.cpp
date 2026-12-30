@@ -1,4 +1,5 @@
 #include "BrowserWindow.h"
+#include "GpuAccel.h"
 #include "HoodaIcons.h"
 #include "Settings.h"
 #include "SettingsPage.h"
@@ -906,8 +907,71 @@ QWidget#SettingsPageRoot QListWidget#SettingsNavList {
 )QSS");
 }
 
+namespace {
+QList<BrowserWindow *> &normalBrowserWindows() {
+    static QList<BrowserWindow *> s_windows;
+    return s_windows;
+}
+
+void installSafeExtensionTabCallbacks() {
+    Hooda::ExtensionManager::instance().setTabCallbacks(
+        []() -> QJsonArray {
+            QJsonArray arr;
+            int idCounter = 1;
+            // ONLY expose non-private windows so private tabs can NEVER leak to extensions
+            for (BrowserWindow *win : normalBrowserWindows()) {
+                if (!win || win->isPrivateMode()) continue;
+                auto *tb = win->findChild<QTabBar *>(QStringLiteral("BrowserTabBar"));
+                auto *stack = win->findChild<QStackedWidget *>();
+                const int cur = tb ? tb->currentIndex() : -1;
+                const int count = tb ? tb->count() : 0;
+                for (int i = 0; i < count; ++i) {
+                    QJsonObject t;
+                    t.insert(QStringLiteral("id"), idCounter++);
+                    t.insert(QStringLiteral("index"), i);
+                    t.insert(QStringLiteral("active"), win->isActiveWindow() && i == cur);
+                    t.insert(QStringLiteral("title"), tb->tabText(i));
+                    QString urlStr;
+                    if (stack && i < stack->count()) {
+                        if (auto *kv = qobject_cast<KHTMLView *>(stack->widget(i))) {
+                            if (kv->part()) urlStr = kv->part()->url().toString();
+                        } else if (qobject_cast<SettingsPage *>(stack->widget(i))) {
+                            urlStr = QStringLiteral("about:settings");
+                        }
+                    }
+                    t.insert(QStringLiteral("url"), urlStr);
+                    arr.append(t);
+                }
+            }
+            return arr;
+        },
+        [](const QString &urlStr) {
+            BrowserWindow *target = nullptr;
+            for (BrowserWindow *win : normalBrowserWindows()) {
+                if (win && !win->isPrivateMode()) {
+                    if (win->isActiveWindow()) { target = win; break; }
+                    if (!target) target = win;
+                }
+            }
+            if (target) {
+                target->createTab(BrowserSettings::instance().resolveAddressInput(urlStr));
+            }
+        }
+    );
+}
+} // namespace
+
 BrowserWindow::BrowserWindow(const QUrl &initialUrl, bool privateMode, QWidget *parent)
     : QMainWindow(parent), m_privateMode(privateMode) {
+    if (m_privateMode) {
+        m_privateNam = KIO::TransferJob::createPrivateNetworkManager(this);
+        m_registeredPrivateWinId = static_cast<quintptr>(winId());
+        KIO::TransferJob::registerPrivateWindow(m_registeredPrivateWinId, m_privateNam);
+    } else {
+        normalBrowserWindows().append(this);
+        installSafeExtensionTabCallbacks();
+    }
+
     setWindowIcon(hoodaAppIcon(m_privateMode));
     setupUi();
     setupMenus();
@@ -922,36 +986,28 @@ BrowserWindow::BrowserWindow(const QUrl &initialUrl, bool privateMode, QWidget *
     connect(&Hooda::ExtensionManager::instance(), &Hooda::ExtensionManager::installFromUrlFinished,
             this, [this](bool ok, const QString &, const QString &msg) {
         statusBar()->showMessage(msg, 6000);
-        if (!ok) {
+        if (!ok && (isActiveWindow() || QApplication::activeWindow() == this)) {
             QMessageBox::warning(this, QStringLiteral("Extension install"), msg);
         }
     });
+    connect(&Hooda::ExtensionManager::instance(), &Hooda::ExtensionManager::packageReadyForConfirmation,
+            this, [this](const QString &tempPath, const Hooda::ExtensionInfo &info, const QString &sourceHost) {
+        QWidget *activeWin = QApplication::activeWindow();
+        const bool isResponsible = (activeWin == this) ||
+                                   (!activeWin && !normalBrowserWindows().isEmpty() && normalBrowserWindows().first() == this);
+        if (!isResponsible) return;
 
-    Hooda::ExtensionManager::instance().setTabCallbacks(
-        [this]() -> QJsonArray {
-            QJsonArray arr;
-            const int cur = m_tabBar ? m_tabBar->currentIndex() : -1;
-            for (int i = 0; i < m_entries.size(); ++i) {
-                QJsonObject t;
-                t.insert(QStringLiteral("id"), i + 1);
-                t.insert(QStringLiteral("index"), i);
-                t.insert(QStringLiteral("active"), i == cur);
-                t.insert(QStringLiteral("title"), m_tabBar ? m_tabBar->tabText(i) : QString());
-                QString urlStr;
-                if (m_entries[i].part) {
-                    urlStr = m_entries[i].part->url().toString();
-                } else if (m_entries[i].settingsPage) {
-                    urlStr = QStringLiteral("about:settings");
-                }
-                t.insert(QStringLiteral("url"), urlStr);
-                arr.append(t);
-            }
-            return arr;
-        },
-        [this](const QString &urlStr) {
-            createTab(BrowserSettings::instance().resolveAddressInput(urlStr));
+        const QString summary = Hooda::ExtensionManager::formatPermissionSummary(info, sourceHost);
+        const auto ans = QMessageBox::question(
+            this, QStringLiteral("Install extension"),
+            summary + QStringLiteral("\n\nInstall this extension in Hooda?"),
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+        if (ans == QMessageBox::Yes) {
+            Hooda::ExtensionManager::instance().commitPendingPackage(tempPath);
+        } else {
+            Hooda::ExtensionManager::instance().discardPendingPackage(tempPath);
         }
-    );
+    });
     rebuildExtensionsBar();
 
     connect(&NeoNexus::JS::ConsoleHub::instance(), &NeoNexus::JS::ConsoleHub::messageLogged,
@@ -973,6 +1029,13 @@ BrowserWindow::BrowserWindow(const QUrl &initialUrl, bool privateMode, QWidget *
     } else {
         createTab(startUrl);
     }
+}
+
+BrowserWindow::~BrowserWindow() {
+    if (m_privateMode && m_registeredPrivateWinId != 0) {
+        KIO::TransferJob::unregisterPrivateWindow(m_registeredPrivateWinId);
+    }
+    normalBrowserWindows().removeAll(this);
 }
 
 bool BrowserWindow::isDarkUiActive() const {
@@ -1372,6 +1435,11 @@ void BrowserWindow::openExtensionPopup(const QString &extId, QWidget *anchor) {
     QUrl baseUrl;
     const QString html = Hooda::ExtensionManager::instance().buildPopupDocumentHtml(extId, &baseUrl);
     popupPart->begin(baseUrl);
+    if (auto *proxy = KJSProxy::proxy(popupPart)) {
+        if (auto *rt = proxy->nexusRuntime()) {
+            rt->enableExtensionPopupApi(extId);
+        }
+    }
     popupPart->write(html);
     popupPart->end();
 
@@ -1428,11 +1496,15 @@ KHTMLPart *BrowserWindow::createTab(const QUrl &url) {
     auto &cfg = BrowserSettings::instance();
 
     auto *part = new KHTMLPart(this, this);
+    if (m_privateMode) {
+        part->setPrivateBrowsing(true, m_privateNam);
+    }
     part->setJScriptEnabled(cfg.javascriptEnabled());
     part->setJavaEnabled(false);
     part->setPluginsEnabled(false);
     part->setAutoloadImages(cfg.autoLoadImages());
     part->setZoomFactor(cfg.defaultZoomPercent());
+    Hooda::GpuAccel::attachToView(part->view());
 
     TabEntry entry;
     entry.part = part;
@@ -1469,13 +1541,8 @@ KHTMLPart *BrowserWindow::createTab(const QUrl &url) {
         }
         if (Hooda::ExtensionManager::isExtensionInstallUrl(reqUrl)) {
             const QString fname = reqUrl.fileName().isEmpty() ? reqUrl.toDisplayString() : reqUrl.fileName();
-            const auto ans = QMessageBox::question(
-                this, QStringLiteral("Install extension"),
-                QStringLiteral("Install extension package \"%1\" in Hooda?").arg(fname));
-            if (ans == QMessageBox::Yes) {
-                statusBar()->showMessage(QStringLiteral("Downloading extension %1...").arg(fname));
-                Hooda::ExtensionManager::instance().installFromUrl(reqUrl);
-            }
+            statusBar()->showMessage(QStringLiteral("Downloading %1 from %2 to review permissions...").arg(fname, reqUrl.host()));
+            Hooda::ExtensionManager::instance().installFromUrl(reqUrl, true /*requireConfirmation*/);
             return;
         }
         if (bargs.newTab() || bargs.forcesNewWindow()) {

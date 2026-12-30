@@ -83,6 +83,8 @@ public:
     void setJavascriptEnabled(bool b) { m_jsEnabled = b; }
     bool autoLoadImages() const { return m_autoLoadImages; }
     void setAutoLoadImages(bool b) { m_autoLoadImages = b; }
+    bool hardwareAcceleration() const { return m_hardwareAcceleration; }
+    void setHardwareAcceleration(bool b) { m_hardwareAcceleration = b; }
     int defaultZoomPercent() const { return m_defaultZoom; }
     void setDefaultZoomPercent(int z) { m_defaultZoom = z; }
 
@@ -115,6 +117,7 @@ private:
     JsEngine m_jsEngine = JsEngine::NexusJS;
     bool m_jsEnabled = true;
     bool m_autoLoadImages = true;
+    bool m_hardwareAcceleration = true;
     int m_defaultZoom = 100;
     QList<Bookmark> m_bookmarks;
 };

@@ -83,17 +83,28 @@ public:
 
     QVector<ExtensionInfo> extensions() const { return m_extensions; }
     const ExtensionInfo *findById(const QString &id) const;
+    bool hasPermission(const QString &extId, const QString &permission) const;
 
     // Install from an unpacked directory containing manifest.json
     // Returns extension id on success, or empty string on error.
     QString installFromFolder(const QString &dirPath, bool copyToManaged = false, QString *errOut = nullptr);
 
+    // Inspect an extension archive (.zip/.xpi/.crx) without installing it
+    bool inspectPackage(const QString &archivePath, ExtensionInfo &outInfo, QString *errOut = nullptr) const;
+
     // Install from a packaged .zip, .xpi (Firefox), or .crx (Chrome CRX2/CRX3) archive
     // Returns extension id on success, or empty string on error.
     QString installFromPackage(const QString &archivePath, QString *errOut = nullptr);
 
-    // Async install from Firefox Add-ons URL, Chrome Web Store URL, or direct .xpi/.crx/.zip URL
-    void installFromUrl(const QUrl &url);
+    // Format a human-readable permission & source summary for install confirmation dialogs
+    static QString formatPermissionSummary(const ExtensionInfo &info, const QString &sourceHost);
+
+    // Async download from trusted HTTPS stores (Firefox Add-ons / Chrome Web Store).
+    // When requireConfirmation is true, emits packageReadyForConfirmation() instead of installing immediately.
+    void installFromUrl(const QUrl &url, bool requireConfirmation = true);
+    void commitPendingPackage(const QString &tempPath);
+    void discardPendingPackage(const QString &tempPath);
+    static bool isTrustedStoreDownloadUrl(const QUrl &url);
     static bool isExtensionInstallUrl(const QUrl &url);
     static QString extractChromeStoreId(const QString &input);
     static QString extractFirefoxAmoSlug(const QString &input);
@@ -108,6 +119,7 @@ public:
     static bool matchesUrlPattern(const QString &pattern, const QUrl &url);
 
     // Pure C++17 + zlib archive extractor supporting .zip, .xpi, and Chrome .crx (CRX2/CRX3)
+    // Enforces strict entry-count, per-file, and total extracted size caps against ZIP bombs.
     static bool extractArchiveToDir(const QString &archivePath, const QString &destDir, QString *errOut = nullptr);
 
     // Network blocking hook (declarative_net_request rules) called by KIO::TransferJob
@@ -142,12 +154,13 @@ public:
 Q_SIGNALS:
     void extensionsChanged();
     void requestBlocked(const QString &extId, const QUrl &url);
+    void packageReadyForConfirmation(const QString &tempPath, const Hooda::ExtensionInfo &info, const QString &sourceHost);
     void installFromUrlFinished(bool ok, const QString &extId, const QString &message);
     void storeSearchFinished(const QVector<Hooda::StoreExtensionItem> &results, const QString &error);
 
 private:
     explicit ExtensionManager(QObject *parent = nullptr);
-    void downloadAndInstallPackage(const QUrl &pkgUrl, const QString &displayLabel);
+    void downloadAndInstallPackage(const QUrl &pkgUrl, const QString &displayLabel, bool requireConfirmation);
 
     bool parseManifest(const QString &rootDir, ExtensionInfo &outInfo, QString *errOut) const;
     void loadDnrRules(const QString &rootDir, ExtensionInfo &info) const;

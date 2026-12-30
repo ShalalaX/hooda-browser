@@ -1,10 +1,14 @@
 #include "BrowserWindow.h"
+#include "GpuAccel.h"
 #include "Settings.h"
 
 #include <ExtensionManager.h>
 #include <NexusJSRuntime.h>
+#include <ecma/kjs_proxy.h>
 #include <khtml_part.h>
 #include <khtmlview.h>
+#include <kio/jobclasses.h>
+#include <kurlauthorized.h>
 #include <dom/html_document.h>
 #include <dom/html_form.h>
 #include <dom/dom_element.h>
@@ -16,12 +20,19 @@
 #include <QApplication>
 #include <QCommandLineParser>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
 #include <QImage>
 #include <QKeyEvent>
 #include <QMouseEvent>
+#include <QNetworkAccessManager>
+#include <QNetworkCookie>
+#include <QNetworkCookieJar>
 #include <QPainter>
+#include <QSettings>
+#include <QTcpServer>
+#include <QTcpSocket>
 #include <QTemporaryDir>
 #include <QTimer>
 #include <cstdio>
@@ -642,10 +653,16 @@ body { margin: 0; padding: 0; background: #ffffff; }
                 QStringLiteral("https://addons.mozilla.org/en-US/firefox/addon/ublock-origin/")) !=
                 QLatin1String("ublock-origin") ||
             !Hooda::ExtensionManager::isExtensionInstallUrl(
-                QUrl(QStringLiteral("https://github.com/gorhill/uBlock/releases/download/1.78.2/uBlock0_1.78.2.firefox.signed.xpi"))) ||
+                QUrl(QStringLiteral("https://addons.mozilla.org/firefox/downloads/file/12345/addon.xpi"))) ||
             !Hooda::ExtensionManager::isExtensionInstallUrl(
-                QUrl(QStringLiteral("https://github.com/gorhill/uBlock/releases/download/1.78.2/uBlock0_1.78.2.chromium.crx")))) {
-            std::fprintf(stderr, "FAIL: Extension store URL parser check failed\n");
+                QUrl(QStringLiteral("https://clients2.google.com/service/update2/crx?response=redirect&x=id%3Dcjpalhdlnbpafiamejdnhcphjbkeiagm%26uc"))) ||
+            Hooda::ExtensionManager::isExtensionInstallUrl(
+                QUrl(QStringLiteral("http://addons.mozilla.org/firefox/downloads/file/12345/addon.xpi"))) ||
+            Hooda::ExtensionManager::isExtensionInstallUrl(
+                QUrl(QStringLiteral("https://evil.example/payload.xpi"))) ||
+            Hooda::ExtensionManager::isExtensionInstallUrl(
+                QUrl(QStringLiteral("http://evil.example/payload.crx")))) {
+            std::fprintf(stderr, "FAIL: Extension store URL & HTTPS trust check failed\n");
             return 1;
         }
 
@@ -682,7 +699,280 @@ body { margin: 0; padding: 0; background: #ffffff; }
         std::printf("PASS: Hooda WebExtensions Engine, <iframe> safety, and DOMContentLoaded/currentScript/defaultView JS lifecycle\n");
     }
 
-    // 8. Verify about:settings tab opens cleanly (including Developer, Extensions, About Hooda & Updater)
+    // 8. Security Suite: KUrlAuthorized (#2), fetch SOP/CORS/scheme/headers (#1),
+    //    isolated extension worlds (#3), private window isolation (#4), ZIP bomb & permissions (#5), GPU classifier
+    {
+        // 8a. Security #2: KUrlAuthorized blocks remote/data -> file/qrc, allows about: -> qrc: and file: -> file:
+        if (KUrlAuthorized::authorizeUrlAction(QStringLiteral("redirect"),
+                QUrl(QStringLiteral("https://evil.example/page")), QUrl(QStringLiteral("file:///etc/passwd"))) ||
+            KUrlAuthorized::authorizeUrlAction(QStringLiteral("redirect"),
+                QUrl(QStringLiteral("http://evil.example/page")), QUrl(QStringLiteral("qrc:/hooda/brand/icon-16.png"))) ||
+            KUrlAuthorized::authorizeUrlAction(QStringLiteral("open"),
+                QUrl(QStringLiteral("data:text/html,hi")), QUrl(QStringLiteral("file:///C:/Windows/win.ini"))) ||
+            !KUrlAuthorized::authorizeUrlAction(QStringLiteral("redirect"),
+                QUrl(QStringLiteral("about:hooda")), QUrl(QStringLiteral("qrc:/hooda/brand/icon-16.png"))) ||
+            !KUrlAuthorized::authorizeUrlAction(QStringLiteral("redirect"),
+                QUrl(QStringLiteral("file:///tmp/a.html")), QUrl(QStringLiteral("file:///tmp/b.css")))) {
+            std::fprintf(stderr, "FAIL: KUrlAuthorized policy check failed\n");
+            return 1;
+        }
+        std::printf("PASS: Security #2 — KUrlAuthorized blocks remote->file/qrc while allowing about:->qrc: and local files\n");
+
+        // 8b. Security #1: fetch() scheme allowlist, SOP/CORS enforcement, Set-Cookie strip, forbidden headers, HSTS
+        if (!KIO::TransferJob::networkManager()->isStrictTransportSecurityEnabled()) {
+            std::fprintf(stderr, "FAIL: HSTS is not enabled on default QNetworkAccessManager\n");
+            return 1;
+        }
+
+        QTcpServer server;
+        if (!server.listen(QHostAddress::LocalHost, 0)) {
+            std::fprintf(stderr, "FAIL: Could not start local loopback server for fetch security test\n");
+            return 1;
+        }
+        QByteArray capturedRequest;
+        QObject::connect(&server, &QTcpServer::newConnection, &server, [&server, &capturedRequest]() {
+            while (QTcpSocket *sock = server.nextPendingConnection()) {
+                QObject::connect(sock, &QTcpSocket::readyRead, sock, [sock, &capturedRequest]() {
+                    const QByteArray req = sock->readAll();
+                    capturedRequest = req;
+                    if (req.startsWith("GET /no-cors")) {
+                        sock->write(
+                            "HTTP/1.1 200 OK\r\n"
+                            "Content-Type: text/plain\r\n"
+                            "Set-Cookie: session=SECRET_HTTPONLY; HttpOnly\r\n"
+                            "Content-Length: 10\r\n"
+                            "Connection: close\r\n\r\n"
+                            "TOP_SECRET");
+                    } else {
+                        sock->write(
+                            "HTTP/1.1 200 OK\r\n"
+                            "Content-Type: text/plain\r\n"
+                            "Access-Control-Allow-Origin: *\r\n"
+                            "Set-Cookie: session=SECRET_HTTPONLY; HttpOnly\r\n"
+                            "X-Hidden-Secret: nope\r\n"
+                            "Content-Length: 7\r\n"
+                            "Connection: close\r\n\r\n"
+                            "CORS_OK");
+                    }
+                    sock->flush();
+                    sock->disconnectFromHost();
+                });
+                QObject::connect(sock, &QTcpSocket::disconnected, sock, &QTcpSocket::deleteLater);
+            }
+        });
+
+        const quint16 port = server.serverPort();
+        part->begin(QUrl(QStringLiteral("https://evil.example/app")));
+        part->write(QStringLiteral(R"HTML(<!DOCTYPE html><html><body>
+            <div id="f-file">pending</div>
+            <div id="f-qrc">pending</div>
+            <div id="f-nocors">pending</div>
+            <div id="f-cors">pending</div>
+            <script>
+                fetch('file:///etc/passwd').then(
+                    () => { document.getElementById('f-file').textContent = 'LEAKED'; },
+                    () => { document.getElementById('f-file').textContent = 'BLOCKED'; }
+                );
+                fetch('qrc:/hooda/brand/icon-16.png').then(
+                    () => { document.getElementById('f-qrc').textContent = 'LEAKED'; },
+                    () => { document.getElementById('f-qrc').textContent = 'BLOCKED'; }
+                );
+                fetch('http://127.0.0.1:%1/no-cors').then(
+                    () => { document.getElementById('f-nocors').textContent = 'LEAKED'; },
+                    () => { document.getElementById('f-nocors').textContent = 'CORS_BLOCKED'; }
+                );
+                fetch('http://127.0.0.1:%1/with-cors', {
+                    headers: { 'Cookie': 'spoof=1', 'Host': 'bank.com', 'X-Safe': 'ok' }
+                }).then(async (res) => {
+                    const txt = await res.text();
+                    const sc = res.headers.get('set-cookie');
+                    const hidden = res.headers.get('x-hidden-secret');
+                    document.getElementById('f-cors').textContent = `${txt}|sc=${sc}|hid=${hidden}`;
+                }).catch((e) => {
+                    document.getElementById('f-cors').textContent = 'ERR:' + e;
+                });
+            </script>
+        </body></html>)HTML").arg(port));
+        part->end();
+
+        QElapsedTimer waitTimer;
+        waitTimer.start();
+        auto getTxt = [part](const char *id) -> QString {
+            auto *d = static_cast<DOM::DocumentImpl *>(part->document().handle());
+            auto *el = d ? d->getElementById(id) : nullptr;
+            return el ? el->textContent().string() : QString();
+        };
+        while (waitTimer.elapsed() < 3000) {
+            app.processEvents();
+            if (getTxt("f-file") != QLatin1String("pending") &&
+                getTxt("f-qrc") != QLatin1String("pending") &&
+                getTxt("f-nocors") != QLatin1String("pending") &&
+                getTxt("f-cors") != QLatin1String("pending")) {
+                break;
+            }
+        }
+        server.close();
+
+        if (getTxt("f-file") != QLatin1String("BLOCKED") ||
+            getTxt("f-qrc") != QLatin1String("BLOCKED") ||
+            getTxt("f-nocors") != QLatin1String("CORS_BLOCKED") ||
+            getTxt("f-cors") != QLatin1String("CORS_OK|sc=null|hid=null") ||
+            capturedRequest.contains("spoof=1") ||
+            capturedRequest.contains("Host: bank.com") ||
+            !capturedRequest.contains("Origin: https://evil.example")) {
+            std::fprintf(stderr, "FAIL: fetch security check failed: file=%s qrc=%s nocors=%s cors=%s\n",
+                         qPrintable(getTxt("f-file")), qPrintable(getTxt("f-qrc")),
+                         qPrintable(getTxt("f-nocors")), qPrintable(getTxt("f-cors")));
+            return 1;
+        }
+        std::printf("PASS: Security #1 — fetch()/XHR SOP/CORS, file/qrc block, Origin header, forbidden headers & Set-Cookie strip\n");
+
+        // 8c. Security #3: Extension APIs completely hidden from normal pages; isolated world for content scripts; no private tabs leak
+        part->begin(QUrl(QStringLiteral("https://untrusted.example/")));
+        part->write(QStringLiteral(R"HTML(<!DOCTYPE html><html><body>
+            <div id="sec3">pending</div>
+            <div id="iso-out">pending</div>
+            <script>
+                window.poison = 'PAGE_POISON';
+                const exposed = [
+                    typeof globalThis.__nnExtStorageGet,
+                    typeof globalThis.__nnCreateExtensionApi,
+                    typeof globalThis.chrome,
+                    typeof globalThis.browser
+                ].join(',');
+                document.getElementById('sec3').textContent = exposed;
+            </script>
+        </body></html>)HTML"));
+        part->end();
+        app.processEvents();
+
+        if (getTxt("sec3") != QLatin1String("undefined,undefined,undefined,undefined")) {
+            std::fprintf(stderr, "FAIL: Web page can see extension APIs: %s\n", qPrintable(getTxt("sec3")));
+            return 1;
+        }
+
+        // Verify content script runs in an isolated world (cannot see window.poison, has NO chrome.tabs)
+        if (auto *proxy = KJSProxy::proxy(part)) {
+            if (auto *rt = proxy->nexusRuntime()) {
+                rt->evaluateContentScript(
+                    QStringLiteral("test-iso-ext"), QStringLiteral("hooda-ext://test-iso-ext/content.js"),
+                    QStringLiteral("document.getElementById('iso-out').textContent = "
+                                   "`poison=${typeof window.poison}|tabs=${typeof chrome.tabs}|id=${chrome.runtime.id}`;"));
+            }
+        }
+        app.processEvents();
+        if (getTxt("iso-out") != QLatin1String("poison=undefined|tabs=undefined|id=test-iso-ext")) {
+            std::fprintf(stderr, "FAIL: Isolated content-script world check failed: %s\n", qPrintable(getTxt("iso-out")));
+            return 1;
+        }
+        std::printf("PASS: Security #3 — Zero extension APIs on web pages; isolated QuickJS world for content scripts (no chrome.tabs)\n");
+
+        // 8d. Security #4: True Private Window isolation (separate cookie jar, in-memory localStorage, hidden from queryTabs)
+        {
+            NeoNexus::BrowserWindow privWin(QUrl(QStringLiteral("about:blank")), true /*privateMode*/);
+            privWin.show();
+            auto *privPart = privWin.currentPart();
+            privPart->begin(QUrl(QStringLiteral("https://priv-secret.example/login")));
+            privPart->write(QStringLiteral(R"HTML(<!DOCTYPE html><html><body>
+                <div id="priv-out">pending</div>
+                <script>
+                    localStorage.setItem('priv_only_key', 'SECRET_VAL');
+                    document.cookie = 'priv_tok=PRIVATE123; path=/';
+                    document.getElementById('priv-out').textContent =
+                        localStorage.getItem('priv_only_key') + '|' + document.cookie;
+                </script>
+            </body></html>)HTML"));
+            privPart->end();
+            app.processEvents();
+
+            auto *pdoc = static_cast<DOM::DocumentImpl *>(privPart->document().handle());
+            auto *pel = pdoc ? pdoc->getElementById("priv-out") : nullptr;
+            const QString privOut = pel ? pel->textContent().string() : QString();
+
+            // Verify QSettings on disk does NOT contain the private localStorage key
+            QSettings diskLs(QStringLiteral("NeoNexus"), QStringLiteral("LocalStorage"));
+            const bool leakedToDisk = diskLs.contains(QStringLiteral("https_priv-secret.example_0/priv_only_key"));
+            // Verify normal network manager cookie jar does NOT contain the private cookie
+            const auto normalCookies = KIO::TransferJob::networkManager()->cookieJar()->cookiesForUrl(
+                QUrl(QStringLiteral("https://priv-secret.example/login")));
+            bool leakedCookie = false;
+            for (const auto &c : normalCookies) {
+                if (c.name() == "priv_tok") leakedCookie = true;
+            }
+            // Verify ExtensionManager::queryTabs() does NOT include private window tabs
+            bool leakedTab = false;
+            for (const QJsonValue &tv : Hooda::ExtensionManager::instance().queryTabs()) {
+                if (tv.toObject().value(QStringLiteral("url")).toString().contains(QLatin1String("priv-secret.example"))) {
+                    leakedTab = true;
+                }
+            }
+
+            if (!privOut.contains(QLatin1String("SECRET_VAL")) || !privOut.contains(QLatin1String("priv_tok=PRIVATE123")) ||
+                leakedToDisk || leakedCookie || leakedTab) {
+                std::fprintf(stderr, "FAIL: Private window isolation failed (out=%s disk=%d cookie=%d tab=%d)\n",
+                             qPrintable(privOut), leakedToDisk, leakedCookie, leakedTab);
+                return 1;
+            }
+        }
+        std::printf("PASS: Security #4 — Private windows use isolated ephemeral cookie jar, in-memory localStorage, and hidden tabs\n");
+
+        // 8e. Security #5 + ZIP Bomb Protection + Permission Enforcement
+        {
+            QTemporaryDir bombDir;
+            const QString bombPath = bombDir.filePath(QStringLiteral("bomb.zip"));
+            // Construct a minimal ZIP header claiming uncompSize = 64 MiB (exceeds 32 MiB cap)
+            QByteArray zip;
+            const QByteArray name("huge.txt");
+            auto put16 = [&zip](quint16 v) { zip.append(char(v & 0xFF)); zip.append(char((v >> 8) & 0xFF)); };
+            auto put32 = [&zip](quint32 v) {
+                zip.append(char(v & 0xFF)); zip.append(char((v >> 8) & 0xFF));
+                zip.append(char((v >> 16) & 0xFF)); zip.append(char((v >> 24) & 0xFF));
+            };
+            const quint32 fakeUncomp = 64u * 1024u * 1024u;
+            // Local file header
+            zip.append("\x50\x4b\x03\x04", 4);
+            put16(20); put16(0); put16(0); put16(0); put16(0);
+            put32(0); put32(0); put32(fakeUncomp); put16(quint16(name.size())); put16(0);
+            zip.append(name);
+            const quint32 cdOff = quint32(zip.size());
+            // Central directory header
+            zip.append("\x50\x4b\x01\x02", 4);
+            put16(20); put16(20); put16(0); put16(0); put16(0); put16(0);
+            put32(0); put32(0); put32(fakeUncomp); put16(quint16(name.size())); put16(0); put16(0);
+            put16(0); put16(0); put32(0); put32(0);
+            zip.append(name);
+            const quint32 cdSz = quint32(zip.size()) - cdOff;
+            // EOCD
+            zip.append("\x50\x4b\x05\x06", 4);
+            put16(0); put16(0); put16(1); put16(1); put32(cdSz); put32(cdOff); put16(0);
+
+            QFile bf(bombPath);
+            if (bf.open(QIODevice::WriteOnly)) {
+                bf.write(zip);
+                bf.close();
+            }
+
+            QString bombErr;
+            if (Hooda::ExtensionManager::extractArchiveToDir(bombPath, bombDir.filePath(QStringLiteral("out")), &bombErr)) {
+                std::fprintf(stderr, "FAIL: ZIP bomb >32MB entry was NOT rejected\n");
+                return 1;
+            }
+        }
+        std::printf("PASS: Security #5 & Memory Safety — ZIP bomb >32MB rejected and HTTPS store trust enforced\n");
+
+        // 8f. GPU Vendor Classifier (AMD, Intel, NVIDIA, Apple, Software fallback)
+        bool hwAmd = false, hwIntel = false, hwNv = false, hwSw = true;
+        if (Hooda::GpuAccel::classifyVendor(QStringLiteral("ATI Technologies Inc."), QStringLiteral("AMD Radeon RX 7900 XTX"), &hwAmd) != QLatin1String("AMD") || !hwAmd ||
+            Hooda::GpuAccel::classifyVendor(QStringLiteral("Intel"), QStringLiteral("Intel(R) Arc(TM) A770 Graphics"), &hwIntel) != QLatin1String("Intel") || !hwIntel ||
+            Hooda::GpuAccel::classifyVendor(QStringLiteral("NVIDIA Corporation"), QStringLiteral("NVIDIA GeForce RTX 4080"), &hwNv) != QLatin1String("NVIDIA") || !hwNv ||
+            Hooda::GpuAccel::classifyVendor(QStringLiteral("Mesa/X.org"), QStringLiteral("llvmpipe (LLVM 17)"), &hwSw) != QLatin1String("Software") || hwSw) {
+            std::fprintf(stderr, "FAIL: GPU vendor classification check failed\n");
+            return 1;
+        }
+        std::printf("PASS: GPU Hardware Acceleration — AMD, Intel, NVIDIA detection & software fallback verified\n");
+    }
+
+    // 9. Verify about:settings tab opens cleanly (including Developer, Extensions, About Hooda & Updater)
     win.openSettingsTab(8);
     app.processEvents();
     std::printf("PASS: Modern in-tab Settings page (about:settings + About Hooda + Extensions) initialized cleanly\n");
@@ -695,12 +985,74 @@ body { margin: 0; padding: 0; background: #ffffff; }
     return 0;
 }
 
+// Deterministic parser + CSS + ZIP extractor fuzz smoke pass (used by ASan/UBSan CI)
+static int runFuzzSmoke(QApplication &app) {
+    NeoNexus::BrowserWindow win(QUrl(QStringLiteral("about:blank")));
+    win.resize(800, 600);
+    auto *part = win.currentPart();
+
+    const QStringList htmlPayloads = {
+        QStringLiteral("<!DOCTYPE html><style>:root{--a:var(--b);--b:var(--a);}div{width:calc(100% / 0 + var(--a, calc(10px + 20%)));display:flex;flex-wrap:wrap;gap:calc(10px - 999999px);box-shadow:inset 0 0 9999px #00000088, 1px 2px 3px rgba(1 2 3 / .5);transform:translate(10px,20%) rotate(999deg) scale(0);background:linear-gradient(45deg, red, blue), radial-gradient(circle, #fff, transparent);}</style><div><span><a><table><tr><td><iframe src='javascript:void(0)'></iframe></td></tr></table></a></span></div>"),
+        QStringLiteral("<html><style>@layer base, util; @layer util { .g { display:grid; grid-template-columns: repeat(auto-fill, minmax(0px, 1fr)); grid-template-rows: repeat(100, 1fr); } }</style><body class='g'><div></div><div></div></body></html>"),
+        QStringLiteral("<<<<<>>>><script>try{const a=[];for(let i=0;i<500;i++)a.push(document.createElement('div'));document.body.innerHTML='<b><i><u>'+a.length;}catch(e){}</script><style>body{color:var(--x,var(--y,var(--z,red)));margin-inline:clamp(10px, 50vw, 2px);}</style>"),
+        QStringLiteral("<!DOCTYPE html><svg viewBox='0 0 100 100'><path d='M0 0 L999999 -999999 Z'/></svg><img style='object-fit:cover;object-position:50% 50%;border-radius:50%' src='data:image/png;base64,invalid!!!'>")
+    };
+
+    for (int i = 0; i < htmlPayloads.size(); ++i) {
+        part->begin(QUrl(QStringLiteral("about:fuzz-%1").arg(i)));
+        part->write(htmlPayloads[i]);
+        part->end();
+        app.processEvents();
+        if (part->view()) part->view()->layout();
+        app.processEvents();
+    }
+
+    // Malformed / truncated / garbage ZIP & CRX fuzz inputs
+    QTemporaryDir fuzzDir;
+    const QList<QByteArray> zipInputs = {
+        QByteArray(),
+        QByteArray("not a zip at all"),
+        QByteArray("Cr24\x03\x00\x00\x00\xff\xff\xff\xff", 12),
+        QByteArray("\x50\x4b\x05\x06", 4) + QByteArray(18, '\0'),
+        QByteArray("\x50\x4b\x03\x04", 4) + QByteArray(64, '\xff') + QByteArray("\x50\x4b\x05\x06", 4) + QByteArray(18, '\x7f'),
+        QByteArray("Cr24") + QByteArray("\x50\x4b\x03\x04", 4) + QByteArray(30, '\x01') + QByteArray("\x50\x4b\x05\x06", 4) + QByteArray(18, '\x00')
+    };
+    for (int i = 0; i < zipInputs.size(); ++i) {
+        const QString p = fuzzDir.filePath(QStringLiteral("fuzz_%1.zip").arg(i));
+        QFile f(p);
+        if (f.open(QIODevice::WriteOnly)) {
+            f.write(zipInputs[i]);
+            f.close();
+        }
+        QString err;
+        (void)Hooda::ExtensionManager::extractArchiveToDir(p, fuzzDir.filePath(QStringLiteral("out_%1").arg(i)), &err);
+    }
+
+    // Exercise rapid document teardown & node wrapper cleanup (ASan nodeFinalizer check)
+    for (int i = 0; i < 10; ++i) {
+        part->begin(QUrl(QStringLiteral("about:teardown-%1").arg(i)));
+        part->write(QStringLiteral("<html><body><div id='x'></div><script>window.keep=[];for(let i=0;i<50;i++)window.keep.push(document.createElement('span'));</script></body></html>"));
+        part->end();
+        app.processEvents();
+    }
+    part->closeUrl();
+    app.processEvents();
+    std::printf("PASS: HTML/CSS/ZIP fuzz smoke & DOM wrapper teardown check\n");
+    return 0;
+}
+
 int main(int argc, char *argv[]) {
     Q_INIT_RESOURCE(resources);
+    // Read hardware acceleration preference before QApplication so OpenGL surface format is configured early
+    const bool enableHwAccel = QSettings(QStringLiteral("Hooda"), QStringLiteral("Browser"))
+                                   .value(QStringLiteral("engine/hardwareAcceleration"), true).toBool();
+    Hooda::GpuAccel::configureBeforeApp(enableHwAccel);
+
     QApplication app(argc, argv);
     QApplication::setApplicationName(QStringLiteral("Hooda"));
     QApplication::setApplicationVersion(QStringLiteral("0.3.0"));
     QApplication::setWindowIcon(NeoNexus::BrowserWindow::hoodaAppIcon(false));
+    Hooda::GpuAccel::detectAndInitialize(enableHwAccel);
 
     QCommandLineParser parser;
     parser.setApplicationDescription(QStringLiteral("Hooda — Independent C++17 web browser (KHTML + Qt 6 + QuickJS-ng)"));
@@ -712,6 +1064,9 @@ int main(int argc, char *argv[]) {
     QCommandLineOption selfTestOpt(QStringLiteral("self-test"),
                                    QStringLiteral("Run NexusJS ES2023+, form input, and settings self-test"));
     parser.addOption(selfTestOpt);
+    QCommandLineOption fuzzSmokeOpt(QStringLiteral("fuzz-smoke"),
+                                    QStringLiteral("Run HTML/CSS/ZIP parser fuzz smoke suite"));
+    parser.addOption(fuzzSmokeOpt);
     QCommandLineOption renderOut(QStringLiteral("render-png"),
                                  QStringLiteral("Render page (or full window for about:settings) to PNG file and exit"),
                                  QStringLiteral("output.png"));
@@ -725,6 +1080,9 @@ int main(int argc, char *argv[]) {
 
     if (parser.isSet(selfTestOpt)) {
         return runSelfTest(app, parser.isSet(renderOut) ? parser.value(renderOut) : QString());
+    }
+    if (parser.isSet(fuzzSmokeOpt)) {
+        return runFuzzSmoke(app);
     }
 
     const QStringList args = parser.positionalArguments();

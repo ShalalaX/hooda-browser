@@ -536,6 +536,11 @@ private:
      */
     bool caretKeyPressEvent(QKeyEvent *);
 
+public:
+    /** Hooda GPU-accelerated overlay viewport hooks */
+    void setGpuOverlay(QWidget *overlay);
+    void paintToPainter(QPainter *p, const QRect &viewportRect);
+
     // ------------------------------------- member variables ------------------------------------
 private:
     friend class KHTMLViewPrivate;

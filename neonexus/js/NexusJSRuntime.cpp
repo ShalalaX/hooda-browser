@@ -85,8 +85,13 @@ static JSValue qStringToJS(JSContext *ctx, const QString &str) {
     return JS_NewStringLen(ctx, utf8.constData(), static_cast<size_t>(utf8.size()));
 }
 
+static Runtime::ContextOpaque *opaqueFromCtx(JSContext *ctx) {
+    return ctx ? static_cast<Runtime::ContextOpaque *>(JS_GetContextOpaque(ctx)) : nullptr;
+}
+
 static Runtime *rtFromCtx(JSContext *ctx) {
-    return static_cast<Runtime *>(JS_GetContextOpaque(ctx));
+    auto *op = opaqueFromCtx(ctx);
+    return op ? op->runtime : nullptr;
 }
 
 static DOM::DocumentImpl *docImplFromCtx(JSContext *ctx) {
@@ -106,9 +111,15 @@ static int interruptHandler(JSContext *, void *opaque) {
 }
 
 static void nodeFinalizer(JSRuntime *, JSValue val) {
-    auto *node = static_cast<DOM::NodeImpl *>(JS_GetOpaque(val, g_nodeClassId));
-    if (node) {
-        node->deref();
+    auto *wrapper = static_cast<Runtime::NodeWrapper *>(JS_GetOpaque(val, g_nodeClassId));
+    if (wrapper) {
+        if (wrapper->rt) {
+            wrapper->rt->unregisterWrapper(wrapper);
+        }
+        if (!wrapper->detached && wrapper->node) {
+            wrapper->node->deref();
+        }
+        delete wrapper;
     }
 }
 
@@ -124,17 +135,18 @@ static JSClassDef g_nodeClassDef = {
 
 class CallbackEventListener : public DOM::EventListener {
 public:
-    CallbackEventListener(Runtime *rt, DOM::NodeImpl *target, JSValue callback)
-        : m_rt(rt), m_target(target), m_callback(callback) {}
+    CallbackEventListener(Runtime *rt, JSContext *ctx, DOM::NodeImpl *target, JSValue callback)
+        : m_rt(rt), m_ctx(ctx), m_target(target), m_callback(callback) {}
 
     void handleEvent(DOM::Event &evt) override {
-        if (m_rt && m_rt->context()) {
-            m_rt->invokeListener(m_target, m_callback, evt);
+        if (m_rt && m_ctx) {
+            m_rt->invokeListener(m_ctx, m_target, m_callback, evt);
         }
     }
 
 private:
     QPointer<Runtime> m_rt;
+    JSContext *m_ctx = nullptr;
     DOM::NodeImpl *m_target = nullptr;
     JSValue m_callback = JS_UNDEFINED;
 };
@@ -203,7 +215,7 @@ static JSValue jsSetTimerImpl(JSContext *ctx, JSValueConst, int argc, JSValueCon
     if (argc >= 2) {
         JS_ToInt32(ctx, &delay, argv[1]);
     }
-    int id = rt->createTimer(cb, qMax(0, delay), repeating != 0);
+    int id = rt->createTimer(ctx, cb, qMax(0, delay), repeating != 0);
     JS_FreeValue(ctx, cb);
     return JS_NewInt32(ctx, id);
 }
@@ -263,7 +275,14 @@ static JSValue jsNativeFetch(JSContext *ctx, JSValueConst, int argc, JSValueCons
     if (!JS_IsNull(argv[3]) && !JS_IsUndefined(argv[3])) {
         body = jsToQString(ctx, argv[3]).toUtf8();
     }
-    rt->startFetch(url, method, headersJson, body, argv[4], argv[5]);
+    QString credentials = QStringLiteral("same-origin");
+    if (argc >= 7 && !JS_IsNull(argv[6]) && !JS_IsUndefined(argv[6])) {
+        const QString c = jsToQString(ctx, argv[6]).trimmed().toLower();
+        if (c == QLatin1String("omit") || c == QLatin1String("include") || c == QLatin1String("same-origin")) {
+            credentials = c;
+        }
+    }
+    rt->startFetch(ctx, url, method, headersJson, body, credentials, argv[4], argv[5]);
     return JS_UNDEFINED;
 }
 
@@ -281,8 +300,13 @@ static JSValue jsStorageGet(JSContext *ctx, JSValueConst, int argc, JSValueConst
     if (argc < 1) return JS_NULL;
     const QString key = jsToQString(ctx, argv[0]);
     if (isLocal) {
-        QSettings s(QStringLiteral("NeoNexus"), QStringLiteral("LocalStorage"));
+        auto *rt = rtFromCtx(ctx);
         const QString fullKey = originKey(ctx) + QLatin1Char('/') + key;
+        if (rt && rt->part() && rt->part()->isPrivateBrowsing()) {
+            if (!rt->hasPrivateStorageKey(fullKey)) return JS_NULL;
+            return qStringToJS(ctx, rt->getPrivateStorageValue(fullKey));
+        }
+        QSettings s(QStringLiteral("NeoNexus"), QStringLiteral("LocalStorage"));
         if (!s.contains(fullKey)) return JS_NULL;
         return qStringToJS(ctx, s.value(fullKey).toString());
     }
@@ -293,9 +317,15 @@ static JSValue jsStorageGet(JSContext *ctx, JSValueConst, int argc, JSValueConst
 static JSValue jsStorageSet(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv, int isLocal) {
     if (argc < 2) return JS_UNDEFINED;
     if (isLocal) {
+        auto *rt = rtFromCtx(ctx);
+        const QString fullKey = originKey(ctx) + QLatin1Char('/') + jsToQString(ctx, argv[0]);
+        const QString val = jsToQString(ctx, argv[1]);
+        if (rt && rt->part() && rt->part()->isPrivateBrowsing()) {
+            rt->setPrivateStorageValue(fullKey, val);
+            return JS_UNDEFINED;
+        }
         QSettings s(QStringLiteral("NeoNexus"), QStringLiteral("LocalStorage"));
-        s.setValue(originKey(ctx) + QLatin1Char('/') + jsToQString(ctx, argv[0]),
-                   jsToQString(ctx, argv[1]));
+        s.setValue(fullKey, val);
     }
     return JS_UNDEFINED;
 }
@@ -303,16 +333,28 @@ static JSValue jsStorageSet(JSContext *ctx, JSValueConst, int argc, JSValueConst
 static JSValue jsStorageRemove(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv, int isLocal) {
     if (argc < 1) return JS_UNDEFINED;
     if (isLocal) {
+        auto *rt = rtFromCtx(ctx);
+        const QString fullKey = originKey(ctx) + QLatin1Char('/') + jsToQString(ctx, argv[0]);
+        if (rt && rt->part() && rt->part()->isPrivateBrowsing()) {
+            rt->removePrivateStorageKey(fullKey);
+            return JS_UNDEFINED;
+        }
         QSettings s(QStringLiteral("NeoNexus"), QStringLiteral("LocalStorage"));
-        s.remove(originKey(ctx) + QLatin1Char('/') + jsToQString(ctx, argv[0]));
+        s.remove(fullKey);
     }
     return JS_UNDEFINED;
 }
 
 static JSValue jsStorageClear(JSContext *ctx, JSValueConst, int, JSValueConst *, int isLocal) {
     if (isLocal) {
+        auto *rt = rtFromCtx(ctx);
+        const QString orig = originKey(ctx);
+        if (rt && rt->part() && rt->part()->isPrivateBrowsing()) {
+            rt->clearPrivateStorageOrigin(orig + QLatin1Char('/'));
+            return JS_UNDEFINED;
+        }
         QSettings s(QStringLiteral("NeoNexus"), QStringLiteral("LocalStorage"));
-        s.beginGroup(originKey(ctx));
+        s.beginGroup(orig);
         s.remove(QString());
         s.endGroup();
     }
@@ -325,7 +367,7 @@ static JSValue jsWindowAlert(JSContext *ctx, JSValueConst, int argc, JSValueCons
     if (rt) rt->logConsole(QStringLiteral("info"), QStringLiteral("[alert] ") + msg);
     if (QApplication::platformName() != QLatin1String("offscreen")) {
         QMessageBox::information(rt && rt->part() ? rt->part()->widget() : nullptr,
-                                 QStringLiteral("Neo Nexus"), msg);
+                                 QStringLiteral("Hooda"), msg);
     }
     return JS_UNDEFINED;
 }
@@ -337,7 +379,7 @@ static JSValue jsWindowConfirm(JSContext *ctx, JSValueConst, int argc, JSValueCo
     }
     auto *rt = rtFromCtx(ctx);
     auto res = QMessageBox::question(rt && rt->part() ? rt->part()->widget() : nullptr,
-                                     QStringLiteral("Neo Nexus"), msg);
+                                     QStringLiteral("Hooda"), msg);
     return JS_NewBool(ctx, res == QMessageBox::Yes);
 }
 
@@ -350,7 +392,7 @@ static JSValue jsWindowPrompt(JSContext *ctx, JSValueConst, int argc, JSValueCon
     auto *rt = rtFromCtx(ctx);
     bool ok = false;
     QString val = QInputDialog::getText(rt && rt->part() ? rt->part()->widget() : nullptr,
-                                        QStringLiteral("Neo Nexus"), msg, QLineEdit::Normal, def, &ok);
+                                        QStringLiteral("Hooda"), msg, QLineEdit::Normal, def, &ok);
     return ok ? qStringToJS(ctx, val) : JS_NULL;
 }
 
@@ -414,7 +456,7 @@ static JSValue nodeListToJSArray(JSContext *ctx, DOM::NodeListImpl *list) {
     if (!list || !rt) return arr;
     const unsigned long len = list->length();
     for (unsigned long i = 0; i < len; ++i) {
-        JS_SetPropertyUint32(ctx, arr, static_cast<uint32_t>(i), rt->wrapNode(list->item(i)));
+        JS_SetPropertyUint32(ctx, arr, static_cast<uint32_t>(i), rt->wrapNodeInContext(ctx, list->item(i)));
     }
     return arr;
 }
@@ -441,20 +483,20 @@ static JSValue jsNodeGetProp(JSContext *ctx, JSValueConst thisVal, int magic) {
         }
         return qStringToJS(ctx, n->textContent().string());
     }
-    case 6: return rt->wrapNode(n->parentNode());
+    case 6: return rt->wrapNodeInContext(ctx, n->parentNode());
     case 7: {
         DOM::NodeImpl *p = n->parentNode();
-        return (p && p->isElementNode()) ? rt->wrapNode(p) : JS_NULL;
+        return (p && p->isElementNode()) ? rt->wrapNodeInContext(ctx, p) : JS_NULL;
     }
-    case 8: return rt->wrapNode(n->firstChild());
-    case 9: return rt->wrapNode(n->lastChild());
-    case 10: return rt->wrapNode(n->nextSibling());
-    case 11: return rt->wrapNode(n->previousSibling());
+    case 8: return rt->wrapNodeInContext(ctx, n->firstChild());
+    case 9: return rt->wrapNodeInContext(ctx, n->lastChild());
+    case 10: return rt->wrapNodeInContext(ctx, n->nextSibling());
+    case 11: return rt->wrapNodeInContext(ctx, n->previousSibling());
     case 12: { // childNodes
         JSValue arr = JS_NewArray(ctx);
         uint32_t i = 0;
         for (DOM::NodeImpl *c = n->firstChild(); c; c = c->nextSibling()) {
-            JS_SetPropertyUint32(ctx, arr, i++, rt->wrapNode(c));
+            JS_SetPropertyUint32(ctx, arr, i++, rt->wrapNodeInContext(ctx, c));
         }
         return arr;
     }
@@ -463,7 +505,7 @@ static JSValue jsNodeGetProp(JSContext *ctx, JSValueConst thisVal, int magic) {
         uint32_t i = 0;
         for (DOM::NodeImpl *c = n->firstChild(); c; c = c->nextSibling()) {
             if (c->isElementNode()) {
-                JS_SetPropertyUint32(ctx, arr, i++, rt->wrapNode(c));
+                JS_SetPropertyUint32(ctx, arr, i++, rt->wrapNodeInContext(ctx, c));
             }
         }
         return arr;
@@ -535,25 +577,25 @@ static JSValue jsNodeGetProp(JSContext *ctx, JSValueConst thisVal, int magic) {
     }
     case 24: { // firstElementChild
         for (DOM::NodeImpl *c = n->firstChild(); c; c = c->nextSibling()) {
-            if (c->isElementNode()) return rt->wrapNode(c);
+            if (c->isElementNode()) return rt->wrapNodeInContext(ctx, c);
         }
         return JS_NULL;
     }
     case 25: { // nextElementSibling
         for (DOM::NodeImpl *s = n->nextSibling(); s; s = s->nextSibling()) {
-            if (s->isElementNode()) return rt->wrapNode(s);
+            if (s->isElementNode()) return rt->wrapNodeInContext(ctx, s);
         }
         return JS_NULL;
     }
     case 26: { // previousElementSibling
         for (DOM::NodeImpl *s = n->previousSibling(); s; s = s->previousSibling()) {
-            if (s->isElementNode()) return rt->wrapNode(s);
+            if (s->isElementNode()) return rt->wrapNodeInContext(ctx, s);
         }
         return JS_NULL;
     }
     case 27: { // lastElementChild
         for (DOM::NodeImpl *c = n->lastChild(); c; c = c->previousSibling()) {
-            if (c->isElementNode()) return rt->wrapNode(c);
+            if (c->isElementNode()) return rt->wrapNodeInContext(ctx, c);
         }
         return JS_NULL;
     }
@@ -747,7 +789,7 @@ static JSValue jsNodeCloneNode(JSContext *ctx, JSValueConst thisVal, int argc, J
     if (!n || !rt) return JS_NULL;
     bool deep = (argc >= 1) ? (JS_ToBool(ctx, argv[0]) != 0) : false;
     WTF::PassRefPtr<DOM::NodeImpl> cloned = n->cloneNode(deep);
-    return rt->wrapNode(cloned.get());
+    return rt->wrapNodeInContext(ctx, cloned.get());
 }
 
 static JSValue jsNodeContains(JSContext *ctx, JSValueConst thisVal, int argc, JSValueConst *argv) {
@@ -767,7 +809,7 @@ static JSValue jsNodeQuerySelector(JSContext *ctx, JSValueConst thisVal, int arg
     if (!n || !rt || argc < 1) return JS_NULL;
     int ec = 0;
     WTF::PassRefPtr<DOM::ElementImpl> found = n->querySelector(DOM::DOMString(jsToQString(ctx, argv[0])), ec);
-    return rt->wrapNode(found.get());
+    return rt->wrapNodeInContext(ctx, found.get());
 }
 
 static JSValue jsNodeQuerySelectorAll(JSContext *ctx, JSValueConst thisVal, int argc, JSValueConst *argv) {
@@ -863,7 +905,7 @@ static JSValue jsNodeAddEventListener(JSContext *ctx, JSValueConst thisVal, int 
             capture = (JS_ToBool(ctx, argv[2]) != 0);
         }
     }
-    rt->registerEventListener(n, type, argv[1], capture);
+    rt->registerEventListener(ctx, n, type, argv[1], capture);
     return JS_UNDEFINED;
 }
 
@@ -874,7 +916,7 @@ static JSValue jsNodeRemoveEventListener(JSContext *ctx, JSValueConst thisVal, i
     if (!rt || !n || argc < 2) return JS_UNDEFINED;
     const QString type = jsToQString(ctx, argv[0]);
     bool capture = (argc >= 3) ? (JS_ToBool(ctx, argv[2]) != 0) : false;
-    rt->unregisterEventListener(n, type, argv[1], capture);
+    rt->unregisterEventListener(ctx, n, type, argv[1], capture);
     return JS_UNDEFINED;
 }
 
@@ -930,7 +972,7 @@ static JSValue jsDocGetElementById(JSContext *ctx, JSValueConst, int argc, JSVal
     auto *rt = rtFromCtx(ctx);
     auto *doc = docImplFromCtx(ctx);
     if (!rt || !doc || argc < 1) return JS_NULL;
-    return rt->wrapNode(doc->getElementById(DOM::DOMString(jsToQString(ctx, argv[0]))));
+    return rt->wrapNodeInContext(ctx, doc->getElementById(DOM::DOMString(jsToQString(ctx, argv[0]))));
 }
 
 static JSValue jsDocQuerySelector(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
@@ -939,7 +981,7 @@ static JSValue jsDocQuerySelector(JSContext *ctx, JSValueConst, int argc, JSValu
     if (!rt || !doc || argc < 1) return JS_NULL;
     int ec = 0;
     WTF::PassRefPtr<DOM::ElementImpl> el = doc->querySelector(DOM::DOMString(jsToQString(ctx, argv[0])), ec);
-    return rt->wrapNode(el.get());
+    return rt->wrapNodeInContext(ctx, el.get());
 }
 
 static JSValue jsDocQuerySelectorAll(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
@@ -970,7 +1012,7 @@ static JSValue jsDocCreateElement(JSContext *ctx, JSValueConst, int argc, JSValu
     if (!rt || !doc || argc < 1) return JS_NULL;
     int ec = 0;
     DOM::ElementImpl *el = doc->createElement(DOM::DOMString(jsToQString(ctx, argv[0])), &ec);
-    return rt->wrapNode(el);
+    return rt->wrapNodeInContext(ctx, el);
 }
 
 static JSValue jsDocCreateElementNS(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
@@ -980,7 +1022,7 @@ static JSValue jsDocCreateElementNS(JSContext *ctx, JSValueConst, int argc, JSVa
     int ec = 0;
     DOM::ElementImpl *el = doc->createElementNS(DOM::DOMString(jsToQString(ctx, argv[0])),
                                                 DOM::DOMString(jsToQString(ctx, argv[1])), &ec);
-    return rt->wrapNode(el);
+    return rt->wrapNodeInContext(ctx, el);
 }
 
 static JSValue jsDocCreateTextNode(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
@@ -988,14 +1030,14 @@ static JSValue jsDocCreateTextNode(JSContext *ctx, JSValueConst, int argc, JSVal
     auto *doc = docImplFromCtx(ctx);
     if (!rt || !doc) return JS_NULL;
     QString text = argc >= 1 ? jsToQString(ctx, argv[0]) : QString();
-    return rt->wrapNode(doc->createTextNode(DOM::DOMString(text)));
+    return rt->wrapNodeInContext(ctx, doc->createTextNode(DOM::DOMString(text)));
 }
 
 static JSValue jsDocCreateFragment(JSContext *ctx, JSValueConst, int, JSValueConst *) {
     auto *rt = rtFromCtx(ctx);
     auto *doc = docImplFromCtx(ctx);
     if (!rt || !doc) return JS_NULL;
-    return rt->wrapNode(doc->createDocumentFragment());
+    return rt->wrapNodeInContext(ctx, doc->createDocumentFragment());
 }
 
 static JSValue jsDocWrite(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
@@ -1012,16 +1054,16 @@ static JSValue jsDocGetProp(JSContext *ctx, JSValueConst, int magic) {
     auto *doc = docImplFromCtx(ctx);
     if (!rt || !doc) return JS_NULL;
     switch (magic) {
-    case 0: return rt->wrapNode(doc->body());
+    case 0: return rt->wrapNodeInContext(ctx, doc->body());
     case 1: {
         WTF::PassRefPtr<DOM::NodeListImpl> heads = doc->getElementsByTagName(DOM::DOMString("head"));
-        return (heads && heads->length() > 0) ? rt->wrapNode(heads->item(0)) : JS_NULL;
+        return (heads && heads->length() > 0) ? rt->wrapNodeInContext(ctx, heads->item(0)) : JS_NULL;
     }
-    case 2: return rt->wrapNode(doc->documentElement());
+    case 2: return rt->wrapNodeInContext(ctx, doc->documentElement());
     case 3: return qStringToJS(ctx, doc->title().string());
     case 4: return qStringToJS(ctx, rt->part() ? rt->part()->url().toString() : QString());
     case 5: return qStringToJS(ctx, doc->parsing() ? QStringLiteral("interactive") : QStringLiteral("complete"));
-    case 6: return rt->wrapNode(doc->focusNode());
+    case 6: return rt->wrapNodeInContext(ctx, doc->focusNode());
     case 7: { // cookie
         if (auto *hdoc = htmlDocFromCtx(ctx)) {
             return qStringToJS(ctx, hdoc->cookie().string());
@@ -1041,12 +1083,12 @@ static JSValue jsDocGetProp(JSContext *ctx, JSValueConst, int magic) {
                     const QString srcAttr = static_cast<DOM::ElementImpl *>(n)->getAttribute(ATTR_SRC).string();
                     if (!curUrl.isEmpty() && !srcAttr.isEmpty() &&
                         (curUrl == srcAttr || curUrl.endsWith(srcAttr) || doc->completeURL(srcAttr) == curUrl)) {
-                        return rt->wrapNode(n);
+                        return rt->wrapNodeInContext(ctx, n);
                     }
                 }
             }
             if (curUrl.isEmpty() || curUrl == (rt->part() ? rt->part()->url().toString() : QString())) {
-                return rt->wrapNode(scripts->item(scripts->length() - 1));
+                return rt->wrapNodeInContext(ctx, scripts->item(scripts->length() - 1));
             }
         }
         JSValue stub = JS_NewObject(ctx);
@@ -1453,6 +1495,7 @@ static const char *kWebBootstrapJS = R"JS(
     global.fetch = function(input, init = {}) {
         const url = typeof input === 'string' ? input : String(input?.url ?? input);
         const method = String(init.method || 'GET').toUpperCase();
+        const credentials = String(init.credentials || 'same-origin').toLowerCase();
         const hdrs = {};
         if (init.headers) {
             const h = new Headers(init.headers);
@@ -1469,7 +1512,7 @@ static const char *kWebBootstrapJS = R"JS(
                 }));
             }, (errMsg) => {
                 reject(new TypeError(errMsg || 'Network request failed'));
-            });
+            }, credentials);
         });
     };
 
@@ -1477,14 +1520,23 @@ static const char *kWebBootstrapJS = R"JS(
         constructor() {
             this.readyState = 0; this.status = 0; this.statusText = '';
             this.responseText = ''; this.response = '';
-            this._headers = {}; this._listeners = {};
+            this.withCredentials = false;
+            this._headers = {}; this._respHeaders = new Headers(); this._listeners = {};
         }
         open(method, url) { this._method = method || 'GET'; this._url = url; this.readyState = 1; }
         setRequestHeader(k, v) { this._headers[k] = v; }
+        getResponseHeader(name) { return this._respHeaders.get(name); }
+        getAllResponseHeaders() {
+            let out = '';
+            this._respHeaders.forEach((v, k) => { out += `${k}: ${v}\r\n`; });
+            return out;
+        }
         addEventListener(type, fn) { (this._listeners[type] ||= []).push(fn); }
         send(body = null) {
-            global.fetch(this._url, { method: this._method, headers: this._headers, body }).then(async (res) => {
+            const credentials = this.withCredentials ? 'include' : 'same-origin';
+            global.fetch(this._url, { method: this._method, headers: this._headers, body, credentials }).then(async (res) => {
                 this.status = res.status; this.statusText = res.statusText;
+                this._respHeaders = res.headers;
                 this.responseText = await res.text(); this.response = this.responseText;
                 this.readyState = 4;
                 if (typeof this.onreadystatechange === 'function') this.onreadystatechange();
@@ -1642,167 +1694,190 @@ static const char *kWebBootstrapJS = R"JS(
     global.parent = global;
     global.frames = global;
     global.devicePixelRatio = 2;
-
-    // 5. Hooda WebExtensions unified Chrome (callback) + Firefox (Promise) API factory
-    const _extListeners = new Map();
-    global.__nnCreateExtensionApi = function(extId) {
-        const makeStorageArea = () => ({
-            get(keys, cb) {
-                let reqKeys = [];
-                let defaults = null;
-                if (typeof keys === 'function') {
-                    cb = keys;
-                } else if (typeof keys === 'string') {
-                    reqKeys = [keys];
-                } else if (Array.isArray(keys)) {
-                    reqKeys = keys.map(String);
-                } else if (keys && typeof keys === 'object') {
-                    defaults = keys;
-                    reqKeys = Object.keys(keys);
-                }
-                let result = {};
-                try {
-                    result = JSON.parse(global.__nnExtStorageGet(extId, JSON.stringify(reqKeys)) || '{}');
-                } catch {}
-                if (defaults) {
-                    result = Object.assign({}, defaults, result);
-                }
-                if (typeof cb === 'function') {
-                    cb(result);
-                    return;
-                }
-                return Promise.resolve(result);
-            },
-            set(items, cb) {
-                try {
-                    global.__nnExtStorageSet(extId, JSON.stringify(items || {}));
-                } catch {}
-                if (typeof cb === 'function') {
-                    cb();
-                    return;
-                }
-                return Promise.resolve();
-            },
-            remove(keys, cb) {
-                const list = Array.isArray(keys) ? keys.map(String) : [String(keys)];
-                global.__nnExtStorageRemove(extId, JSON.stringify(list));
-                if (typeof cb === 'function') {
-                    cb();
-                    return;
-                }
-                return Promise.resolve();
-            },
-            clear(cb) {
-                global.__nnExtStorageClear(extId);
-                if (typeof cb === 'function') {
-                    cb();
-                    return;
-                }
-                return Promise.resolve();
-            }
-        });
-
-        const getListeners = () => {
-            if (!_extListeners.has(extId)) _extListeners.set(extId, []);
-            return _extListeners.get(extId);
-        };
-
-        const actionStub = {
-            setBadgeText() { return Promise.resolve(); },
-            setBadgeBackgroundColor() { return Promise.resolve(); },
-            setTitle() { return Promise.resolve(); },
-            setIcon() { return Promise.resolve(); },
-            onClicked: { addListener() {}, removeListener() {} }
-        };
-
-        return {
-            runtime: {
-                id: extId,
-                lastError: null,
-                getManifest() {
-                    try { return JSON.parse(global.__nnExtGetManifest(extId) || '{}'); } catch { return {}; }
-                },
-                getURL(relPath) {
-                    return global.__nnExtGetURL(extId, String(relPath || ''));
-                },
-                sendMessage(msg, cb) {
-                    const listeners = getListeners();
-                    let replyVal = undefined;
-                    const sendResponse = (resp) => { replyVal = resp; };
-                    for (const fn of listeners) {
-                        try {
-                            const r = fn(msg, { id: extId, url: global.__nnGetHref() }, sendResponse);
-                            if (r !== undefined && replyVal === undefined) replyVal = r;
-                        } catch (e) { console.error(e); }
-                    }
-                    if (typeof cb === 'function') {
-                        cb(replyVal);
-                        return;
-                    }
-                    return Promise.resolve(replyVal);
-                },
-                onMessage: {
-                    addListener(fn) { if (typeof fn === 'function') getListeners().push(fn); },
-                    removeListener(fn) {
-                        const list = getListeners();
-                        const idx = list.indexOf(fn);
-                        if (idx >= 0) list.splice(idx, 1);
-                    },
-                    hasListener(fn) { return getListeners().includes(fn); }
-                }
-            },
-            storage: {
-                local: makeStorageArea(),
-                sync: makeStorageArea(),
-                session: makeStorageArea(),
-                onChanged: { addListener() {}, removeListener() {} }
-            },
-            tabs: {
-                query(queryInfo, cb) {
-                    let tabs = [];
-                    try { tabs = JSON.parse(global.__nnExtTabsQuery() || '[]'); } catch {}
-                    if (queryInfo && typeof queryInfo === 'object') {
-                        if (queryInfo.active === true) tabs = tabs.filter(t => t.active);
-                    }
-                    if (typeof cb === 'function') {
-                        cb(tabs);
-                        return;
-                    }
-                    return Promise.resolve(tabs);
-                },
-                create(createProps, cb) {
-                    const url = createProps && createProps.url ? String(createProps.url) : 'about:hooda';
-                    global.__nnExtTabsCreate(url);
-                    const tabObj = { id: Date.now(), url, active: true };
-                    if (typeof cb === 'function') {
-                        cb(tabObj);
-                        return;
-                    }
-                    return Promise.resolve(tabObj);
-                }
-            },
-            i18n: {
-                getMessage(name) { return global.__nnExtGetI18n(extId, String(name || '')); },
-                getUILanguage() { return 'en-US'; }
-            },
-            action: actionStub,
-            browserAction: actionStub,
-            permissions: {
-                contains(_p, cb) { if (typeof cb === 'function') { cb(true); return; } return Promise.resolve(true); }
-            }
-        };
-    };
 })(globalThis);
 )JS";
 
-// ---- Hooda WebExtensions Native Bridge Functions ----
+// ---- Scoped Extension API Bootstrap (NEVER exposed on normal web pages) ----
+// Receives (extId, nativeBridge, allowTabs) as arguments so no __nnExt* globals exist anywhere.
+static const char *kExtensionApiBootstrapJS = R"JS(
+(function(extId, bridge, allowTabs) {
+    const _extListeners = [];
+    const makeStorageArea = () => ({
+        get(keys, cb) {
+            let reqKeys = [];
+            let defaults = null;
+            if (typeof keys === 'function') {
+                cb = keys;
+            } else if (typeof keys === 'string') {
+                reqKeys = [keys];
+            } else if (Array.isArray(keys)) {
+                reqKeys = keys.map(String);
+            } else if (keys && typeof keys === 'object') {
+                defaults = keys;
+                reqKeys = Object.keys(keys);
+            }
+            let result = {};
+            try {
+                result = JSON.parse(bridge.storageGet(JSON.stringify(reqKeys)) || '{}');
+            } catch {}
+            if (defaults) {
+                result = Object.assign({}, defaults, result);
+            }
+            if (typeof cb === 'function') {
+                cb(result);
+                return;
+            }
+            return Promise.resolve(result);
+        },
+        set(items, cb) {
+            try {
+                bridge.storageSet(JSON.stringify(items || {}));
+            } catch {}
+            if (typeof cb === 'function') {
+                cb();
+                return;
+            }
+            return Promise.resolve();
+        },
+        remove(keys, cb) {
+            const list = Array.isArray(keys) ? keys.map(String) : [String(keys)];
+            bridge.storageRemove(JSON.stringify(list));
+            if (typeof cb === 'function') {
+                cb();
+                return;
+            }
+            return Promise.resolve();
+        },
+        clear(cb) {
+            bridge.storageClear();
+            if (typeof cb === 'function') {
+                cb();
+                return;
+            }
+            return Promise.resolve();
+        }
+    });
+
+    const actionStub = {
+        setBadgeText() { return Promise.resolve(); },
+        setBadgeBackgroundColor() { return Promise.resolve(); },
+        setTitle() { return Promise.resolve(); },
+        setIcon() { return Promise.resolve(); },
+        onClicked: { addListener() {}, removeListener() {} }
+    };
+
+    const api = {
+        runtime: {
+            id: extId,
+            lastError: null,
+            getManifest() {
+                try { return JSON.parse(bridge.getManifest() || '{}'); } catch { return {}; }
+            },
+            getURL(relPath) {
+                return bridge.getURL(String(relPath || ''));
+            },
+            sendMessage(msg, cb) {
+                let replyVal = undefined;
+                const sendResponse = (resp) => { replyVal = resp; };
+                for (const fn of _extListeners) {
+                    try {
+                        const r = fn(msg, { id: extId, url: globalThis.__nnGetHref() }, sendResponse);
+                        if (r !== undefined && replyVal === undefined) replyVal = r;
+                    } catch (e) { console.error(e); }
+                }
+                if (typeof cb === 'function') {
+                    cb(replyVal);
+                    return;
+                }
+                return Promise.resolve(replyVal);
+            },
+            onMessage: {
+                addListener(fn) { if (typeof fn === 'function') _extListeners.push(fn); },
+                removeListener(fn) {
+                    const idx = _extListeners.indexOf(fn);
+                    if (idx >= 0) _extListeners.splice(idx, 1);
+                },
+                hasListener(fn) { return _extListeners.includes(fn); }
+            }
+        },
+        storage: {
+            local: makeStorageArea(),
+            sync: makeStorageArea(),
+            session: makeStorageArea(),
+            onChanged: { addListener() {}, removeListener() {} }
+        },
+        i18n: {
+            getMessage(name) { return bridge.getI18n(String(name || '')); },
+            getUILanguage() { return 'en-US'; }
+        },
+        action: actionStub,
+        browserAction: actionStub,
+        permissions: {
+            contains(query, cb) {
+                let ok = true;
+                if (query && Array.isArray(query.permissions)) {
+                    for (const p of query.permissions) {
+                        if (!bridge.hasPermission(String(p))) { ok = false; break; }
+                    }
+                }
+                if (typeof cb === 'function') { cb(ok); return; }
+                return Promise.resolve(ok);
+            }
+        }
+    };
+
+    if (allowTabs) {
+        api.tabs = {
+            query(queryInfo, cb) {
+                let tabs = [];
+                try { tabs = JSON.parse(bridge.tabsQuery() || '[]'); } catch {}
+                if (queryInfo && typeof queryInfo === 'object') {
+                    if (queryInfo.active === true) tabs = tabs.filter(t => t.active);
+                }
+                if (typeof cb === 'function') {
+                    cb(tabs);
+                    return;
+                }
+                return Promise.resolve(tabs);
+            },
+            create(createProps, cb) {
+                const url = createProps && createProps.url ? String(createProps.url) : 'about:hooda';
+                bridge.tabsCreate(url);
+                const tabObj = { id: Date.now(), url, active: true };
+                if (typeof cb === 'function') {
+                    cb(tabObj);
+                    return;
+                }
+                return Promise.resolve(tabObj);
+            }
+        };
+    }
+
+    globalThis.chrome = api;
+    globalThis.browser = api;
+})
+)JS";
+
+// ---- Scoped Hooda WebExtensions Native Bridge Functions ----
+// All functions read extensionId strictly from C++ ContextOpaque (never from JS arguments!).
+
+static QString verifiedExtIdFromCtx(JSContext *ctx, bool requirePopup = false) {
+    auto *op = opaqueFromCtx(ctx);
+    if (!op || op->extensionId.isEmpty()) return QString();
+    if (!op->isPopup && !op->isContentScript) return QString();
+    if (requirePopup && !op->isPopup) return QString();
+    return op->extensionId;
+}
 
 static JSValue jsExtStorageGet(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
-    if (argc < 1) return qStringToJS(ctx, QStringLiteral("{}"));
-    const QString extId = jsToQString(ctx, argv[0]);
+    const QString extId = verifiedExtIdFromCtx(ctx);
+    if (extId.isEmpty()) return qStringToJS(ctx, QStringLiteral("{}"));
+    if (!Hooda::ExtensionManager::instance().hasPermission(extId, QStringLiteral("storage"))) {
+        return qStringToJS(ctx, QStringLiteral("{}"));
+    }
     QStringList keys;
-    if (argc >= 2) {
-        const QJsonDocument kd = QJsonDocument::fromJson(jsToQString(ctx, argv[1]).toUtf8());
+    if (argc >= 1) {
+        const QJsonDocument kd = QJsonDocument::fromJson(jsToQString(ctx, argv[0]).toUtf8());
         if (kd.isArray()) {
             for (const QJsonValue &v : kd.array()) {
                 if (v.isString()) keys.append(v.toString());
@@ -1814,9 +1889,12 @@ static JSValue jsExtStorageGet(JSContext *ctx, JSValueConst, int argc, JSValueCo
 }
 
 static JSValue jsExtStorageSet(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
-    if (argc < 2) return JS_FALSE;
-    const QString extId = jsToQString(ctx, argv[0]);
-    const QJsonDocument idoc = QJsonDocument::fromJson(jsToQString(ctx, argv[1]).toUtf8());
+    const QString extId = verifiedExtIdFromCtx(ctx);
+    if (extId.isEmpty() || argc < 1) return JS_FALSE;
+    if (!Hooda::ExtensionManager::instance().hasPermission(extId, QStringLiteral("storage"))) {
+        return JS_FALSE;
+    }
+    const QJsonDocument idoc = QJsonDocument::fromJson(jsToQString(ctx, argv[0]).toUtf8());
     if (idoc.isObject()) {
         Hooda::ExtensionManager::instance().storageSet(extId, idoc.object());
         return JS_TRUE;
@@ -1825,10 +1903,13 @@ static JSValue jsExtStorageSet(JSContext *ctx, JSValueConst, int argc, JSValueCo
 }
 
 static JSValue jsExtStorageRemove(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
-    if (argc < 2) return JS_FALSE;
-    const QString extId = jsToQString(ctx, argv[0]);
+    const QString extId = verifiedExtIdFromCtx(ctx);
+    if (extId.isEmpty() || argc < 1) return JS_FALSE;
+    if (!Hooda::ExtensionManager::instance().hasPermission(extId, QStringLiteral("storage"))) {
+        return JS_FALSE;
+    }
     QStringList keys;
-    const QJsonDocument kd = QJsonDocument::fromJson(jsToQString(ctx, argv[1]).toUtf8());
+    const QJsonDocument kd = QJsonDocument::fromJson(jsToQString(ctx, argv[0]).toUtf8());
     if (kd.isArray()) {
         for (const QJsonValue &v : kd.array()) {
             if (v.isString()) keys.append(v.toString());
@@ -1838,41 +1919,116 @@ static JSValue jsExtStorageRemove(JSContext *ctx, JSValueConst, int argc, JSValu
     return JS_TRUE;
 }
 
-static JSValue jsExtStorageClear(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
-    if (argc < 1) return JS_FALSE;
-    Hooda::ExtensionManager::instance().storageClear(jsToQString(ctx, argv[0]));
+static JSValue jsExtStorageClear(JSContext *ctx, JSValueConst, int, JSValueConst *) {
+    const QString extId = verifiedExtIdFromCtx(ctx);
+    if (extId.isEmpty()) return JS_FALSE;
+    if (!Hooda::ExtensionManager::instance().hasPermission(extId, QStringLiteral("storage"))) {
+        return JS_FALSE;
+    }
+    Hooda::ExtensionManager::instance().storageClear(extId);
     return JS_TRUE;
 }
 
-static JSValue jsExtGetManifest(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
-    if (argc < 1) return qStringToJS(ctx, QStringLiteral("{}"));
-    const auto *ext = Hooda::ExtensionManager::instance().findById(jsToQString(ctx, argv[0]));
+static JSValue jsExtGetManifest(JSContext *ctx, JSValueConst, int, JSValueConst *) {
+    const QString extId = verifiedExtIdFromCtx(ctx);
+    if (extId.isEmpty()) return qStringToJS(ctx, QStringLiteral("{}"));
+    const auto *ext = Hooda::ExtensionManager::instance().findById(extId);
     if (!ext) return qStringToJS(ctx, QStringLiteral("{}"));
     return qStringToJS(ctx, QString::fromUtf8(QJsonDocument(ext->rawManifest).toJson(QJsonDocument::Compact)));
 }
 
 static JSValue jsExtGetURL(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
-    if (argc < 2) return qStringToJS(ctx, QString());
+    const QString extId = verifiedExtIdFromCtx(ctx);
+    if (extId.isEmpty() || argc < 1) return qStringToJS(ctx, QString());
     return qStringToJS(ctx, Hooda::ExtensionManager::instance().resolveExtensionUrl(
-                                jsToQString(ctx, argv[0]), jsToQString(ctx, argv[1])));
+                                extId, jsToQString(ctx, argv[0])));
 }
 
 static JSValue jsExtGetI18n(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
-    if (argc < 2) return qStringToJS(ctx, QString());
+    const QString extId = verifiedExtIdFromCtx(ctx);
+    if (extId.isEmpty() || argc < 1) return qStringToJS(ctx, QString());
     return qStringToJS(ctx, Hooda::ExtensionManager::instance().getI18nMessage(
-                                jsToQString(ctx, argv[0]), jsToQString(ctx, argv[1])));
+                                extId, jsToQString(ctx, argv[0])));
+}
+
+static JSValue jsExtHasPermission(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    const QString extId = verifiedExtIdFromCtx(ctx);
+    if (extId.isEmpty() || argc < 1) return JS_FALSE;
+    return JS_NewBool(ctx, Hooda::ExtensionManager::instance().hasPermission(
+                               extId, jsToQString(ctx, argv[0])));
 }
 
 static JSValue jsExtTabsQuery(JSContext *ctx, JSValueConst, int, JSValueConst *) {
-    const QJsonArray tabs = Hooda::ExtensionManager::instance().queryTabs();
+    // Only extension popup contexts may call tabs.query (never web pages or content scripts)
+    const QString extId = verifiedExtIdFromCtx(ctx, true /*requirePopup*/);
+    if (extId.isEmpty()) return qStringToJS(ctx, QStringLiteral("[]"));
+    const bool allowUrlTitle = Hooda::ExtensionManager::instance().hasPermission(extId, QStringLiteral("tabs")) ||
+                               Hooda::ExtensionManager::instance().hasPermission(extId, QStringLiteral("activeTab"));
+    QJsonArray tabs = Hooda::ExtensionManager::instance().queryTabs();
+    if (!allowUrlTitle) {
+        QJsonArray redacted;
+        for (const QJsonValue &v : tabs) {
+            QJsonObject o = v.toObject();
+            o.remove(QStringLiteral("url"));
+            o.remove(QStringLiteral("title"));
+            redacted.append(o);
+        }
+        tabs = redacted;
+    }
     return qStringToJS(ctx, QString::fromUtf8(QJsonDocument(tabs).toJson(QJsonDocument::Compact)));
 }
 
 static JSValue jsExtTabsCreate(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
-    if (argc >= 1) {
-        Hooda::ExtensionManager::instance().requestCreateTab(jsToQString(ctx, argv[0]));
+    const QString extId = verifiedExtIdFromCtx(ctx, true /*requirePopup*/);
+    if (extId.isEmpty() || argc < 1) return JS_UNDEFINED;
+    const QString urlStr = jsToQString(ctx, argv[0]);
+    const QUrl u(urlStr);
+    const QString scheme = u.scheme().toLower();
+    if (scheme == QLatin1String("http") || scheme == QLatin1String("https") || scheme == QLatin1String("about")) {
+        Hooda::ExtensionManager::instance().requestCreateTab(urlStr);
     }
     return JS_UNDEFINED;
+}
+
+// ---- Security Helpers (SOP / CORS / Forbidden Headers) ----
+
+QString Runtime::originOfUrl(const QUrl &url) {
+    if (!url.isValid()) return QStringLiteral("null");
+    const QString scheme = url.scheme().toLower();
+    if (scheme != QLatin1String("http") && scheme != QLatin1String("https")) {
+        return QStringLiteral("null");
+    }
+    const QString host = url.host().toLower();
+    if (host.isEmpty()) return QStringLiteral("null");
+    const int port = url.port(-1);
+    const int defPort = (scheme == QLatin1String("https")) ? 443 : 80;
+    if (port != -1 && port != defPort) {
+        return QStringLiteral("%1://%2:%3").arg(scheme, host).arg(port);
+    }
+    return QStringLiteral("%1://%2").arg(scheme, host);
+}
+
+bool Runtime::isForbiddenRequestHeader(const QByteArray &lowerHeaderName) {
+    if (lowerHeaderName.startsWith("proxy-") || lowerHeaderName.startsWith("sec-")) {
+        return true;
+    }
+    static const QSet<QByteArray> kForbidden = {
+        "accept-charset", "accept-encoding",
+        "access-control-request-headers", "access-control-request-method",
+        "connection", "content-length", "cookie", "cookie2",
+        "date", "dnt", "expect", "host", "keep-alive",
+        "origin", "referer", "te", "trailer", "transfer-encoding",
+        "upgrade", "via"
+    };
+    return kForbidden.contains(lowerHeaderName);
+}
+
+static bool isCorsSafelistedResponseHeader(const QByteArray &lowerHeaderName) {
+    static const QSet<QByteArray> kSafelisted = {
+        "cache-control", "content-language", "content-length",
+        "content-type", "expires", "last-modified", "pragma"
+    };
+    return kSafelisted.contains(lowerHeaderName);
 }
 
 // ---- Runtime Implementation ----
@@ -1894,6 +2050,50 @@ bool Runtime::isExecutionTimedOut() const {
     return m_evalGuardActive && m_evalGuard.elapsed() > 5000;
 }
 
+bool Runtime::hasPrivateStorageKey(const QString &fullKey) const {
+    return m_privateLocalStorage.contains(fullKey);
+}
+
+QString Runtime::getPrivateStorageValue(const QString &fullKey) const {
+    return m_privateLocalStorage.value(fullKey);
+}
+
+void Runtime::setPrivateStorageValue(const QString &fullKey, const QString &value) {
+    m_privateLocalStorage.insert(fullKey, value);
+}
+
+void Runtime::removePrivateStorageKey(const QString &fullKey) {
+    m_privateLocalStorage.remove(fullKey);
+}
+
+void Runtime::clearPrivateStorageOrigin(const QString &originPrefix) {
+    for (auto it = m_privateLocalStorage.begin(); it != m_privateLocalStorage.end();) {
+        if (it.key().startsWith(originPrefix)) {
+            it = m_privateLocalStorage.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void Runtime::unregisterWrapper(NodeWrapper *w) {
+    m_liveWrappers.remove(w);
+}
+
+void Runtime::detachAllWrappedNodes() {
+    const auto wrappers = m_liveWrappers;
+    m_liveWrappers.clear();
+    for (NodeWrapper *w : wrappers) {
+        if (!w) continue;
+        if (!w->detached && w->node) {
+            w->node->deref();
+            w->node = nullptr;
+            w->detached = true;
+        }
+        w->rt = nullptr;
+    }
+}
+
 void Runtime::ensureInitialized() {
     if (m_ctx) return;
 
@@ -1907,80 +2107,81 @@ void Runtime::ensureInitialized() {
     }
     JS_NewClass(m_rt, g_nodeClassId, &g_nodeClassDef);
 
-    m_ctx = JS_NewContext(m_rt);
-    JS_SetContextOpaque(m_ctx, this);
-
-    m_nodeProto = JS_NewObject(m_ctx);
-    JS_SetPropertyFunctionList(m_ctx, m_nodeProto, g_nodeProtoFuncs,
-                               static_cast<int>(sizeof(g_nodeProtoFuncs) / sizeof(g_nodeProtoFuncs[0])));
-    JS_SetClassProto(m_ctx, g_nodeClassId, JS_DupValue(m_ctx, m_nodeProto));
-
-    installGlobals();
-    installWebBootstrap();
+    m_ctx = createStandardContext(QString(), false, false);
+    m_mainOpaque = opaqueFromCtx(m_ctx);
 }
 
-void Runtime::installGlobals() {
-    JSValue global = JS_GetGlobalObject(m_ctx);
+JSContext *Runtime::createStandardContext(const QString &extId, bool isPopup, bool isContentScript) {
+    JSContext *ctx = JS_NewContext(m_rt);
+    auto *opaque = new ContextOpaque();
+    opaque->runtime = this;
+    opaque->extensionId = extId;
+    opaque->isPopup = isPopup;
+    opaque->isContentScript = isContentScript;
+    JS_SetContextOpaque(ctx, opaque);
+    m_contextOpaques.append(opaque);
 
-    JS_SetPropertyStr(m_ctx, global, "__NexusNodeProto", JS_DupValue(m_ctx, m_nodeProto));
+    opaque->nodeProto = JS_NewObject(ctx);
+    JS_SetPropertyFunctionList(ctx, opaque->nodeProto, g_nodeProtoFuncs,
+                               static_cast<int>(sizeof(g_nodeProtoFuncs) / sizeof(g_nodeProtoFuncs[0])));
+    JS_SetClassProto(ctx, g_nodeClassId, JS_DupValue(ctx, opaque->nodeProto));
+
+    installGlobals(ctx, opaque);
+    installWebBootstrap(ctx);
+    return ctx;
+}
+
+void Runtime::installGlobals(JSContext *ctx, ContextOpaque *opaque) {
+    JSValue global = JS_GetGlobalObject(ctx);
+
+    JS_SetPropertyStr(ctx, global, "__NexusNodeProto", JS_DupValue(ctx, opaque->nodeProto));
 
     // document
-    m_documentObj = JS_NewObject(m_ctx);
-    JS_SetPropertyFunctionList(m_ctx, m_documentObj, g_documentFuncs,
+    opaque->documentObj = JS_NewObject(ctx);
+    JS_SetPropertyFunctionList(ctx, opaque->documentObj, g_documentFuncs,
                                static_cast<int>(sizeof(g_documentFuncs) / sizeof(g_documentFuncs[0])));
-    JS_SetPropertyStr(m_ctx, global, "document", JS_DupValue(m_ctx, m_documentObj));
+    JS_SetPropertyStr(ctx, global, "document", JS_DupValue(ctx, opaque->documentObj));
 
     // console
-    JSValue consoleObj = JS_NewObject(m_ctx);
-    JS_SetPropertyStr(m_ctx, consoleObj, "log", JS_NewCFunctionMagic(m_ctx, jsConsoleLogImpl, "log", 1, JS_CFUNC_generic_magic, 0));
-    JS_SetPropertyStr(m_ctx, consoleObj, "info", JS_NewCFunctionMagic(m_ctx, jsConsoleLogImpl, "info", 1, JS_CFUNC_generic_magic, 1));
-    JS_SetPropertyStr(m_ctx, consoleObj, "warn", JS_NewCFunctionMagic(m_ctx, jsConsoleLogImpl, "warn", 1, JS_CFUNC_generic_magic, 2));
-    JS_SetPropertyStr(m_ctx, consoleObj, "error", JS_NewCFunctionMagic(m_ctx, jsConsoleLogImpl, "error", 1, JS_CFUNC_generic_magic, 3));
-    JS_SetPropertyStr(m_ctx, consoleObj, "debug", JS_NewCFunctionMagic(m_ctx, jsConsoleLogImpl, "debug", 1, JS_CFUNC_generic_magic, 4));
-    JS_SetPropertyStr(m_ctx, global, "console", consoleObj);
+    JSValue consoleObj = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, consoleObj, "log", JS_NewCFunctionMagic(ctx, jsConsoleLogImpl, "log", 1, JS_CFUNC_generic_magic, 0));
+    JS_SetPropertyStr(ctx, consoleObj, "info", JS_NewCFunctionMagic(ctx, jsConsoleLogImpl, "info", 1, JS_CFUNC_generic_magic, 1));
+    JS_SetPropertyStr(ctx, consoleObj, "warn", JS_NewCFunctionMagic(ctx, jsConsoleLogImpl, "warn", 1, JS_CFUNC_generic_magic, 2));
+    JS_SetPropertyStr(ctx, consoleObj, "error", JS_NewCFunctionMagic(ctx, jsConsoleLogImpl, "error", 1, JS_CFUNC_generic_magic, 3));
+    JS_SetPropertyStr(ctx, consoleObj, "debug", JS_NewCFunctionMagic(ctx, jsConsoleLogImpl, "debug", 1, JS_CFUNC_generic_magic, 4));
+    JS_SetPropertyStr(ctx, global, "console", consoleObj);
 
     // performance
-    JSValue perfObj = JS_NewObject(m_ctx);
-    JS_SetPropertyStr(m_ctx, perfObj, "now", JS_NewCFunction(m_ctx, jsPerformanceNow, "now", 0));
-    JS_SetPropertyStr(m_ctx, global, "performance", perfObj);
+    JSValue perfObj = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, perfObj, "now", JS_NewCFunction(ctx, jsPerformanceNow, "now", 0));
+    JS_SetPropertyStr(ctx, global, "performance", perfObj);
 
     // Timers & base64 & alerts & window events
-    JS_SetPropertyStr(m_ctx, global, "setTimeout", JS_NewCFunctionMagic(m_ctx, jsSetTimerImpl, "setTimeout", 2, JS_CFUNC_generic_magic, 0));
-    JS_SetPropertyStr(m_ctx, global, "setInterval", JS_NewCFunctionMagic(m_ctx, jsSetTimerImpl, "setInterval", 2, JS_CFUNC_generic_magic, 1));
-    JS_SetPropertyStr(m_ctx, global, "clearTimeout", JS_NewCFunction(m_ctx, jsClearTimer, "clearTimeout", 1));
-    JS_SetPropertyStr(m_ctx, global, "clearInterval", JS_NewCFunction(m_ctx, jsClearTimer, "clearInterval", 1));
-    JS_SetPropertyStr(m_ctx, global, "atob", JS_NewCFunction(m_ctx, jsAtob, "atob", 1));
-    JS_SetPropertyStr(m_ctx, global, "btoa", JS_NewCFunction(m_ctx, jsBtoa, "btoa", 1));
-    JS_SetPropertyStr(m_ctx, global, "alert", JS_NewCFunction(m_ctx, jsWindowAlert, "alert", 1));
-    JS_SetPropertyStr(m_ctx, global, "confirm", JS_NewCFunction(m_ctx, jsWindowConfirm, "confirm", 1));
-    JS_SetPropertyStr(m_ctx, global, "prompt", JS_NewCFunction(m_ctx, jsWindowPrompt, "prompt", 2));
-    JS_SetPropertyStr(m_ctx, global, "scrollTo", JS_NewCFunction(m_ctx, jsWindowScrollTo, "scrollTo", 2));
-    JS_SetPropertyStr(m_ctx, global, "addEventListener", JS_NewCFunction(m_ctx, jsNodeAddEventListener, "addEventListener", 3));
-    JS_SetPropertyStr(m_ctx, global, "removeEventListener", JS_NewCFunction(m_ctx, jsNodeRemoveEventListener, "removeEventListener", 3));
+    JS_SetPropertyStr(ctx, global, "setTimeout", JS_NewCFunctionMagic(ctx, jsSetTimerImpl, "setTimeout", 2, JS_CFUNC_generic_magic, 0));
+    JS_SetPropertyStr(ctx, global, "setInterval", JS_NewCFunctionMagic(ctx, jsSetTimerImpl, "setInterval", 2, JS_CFUNC_generic_magic, 1));
+    JS_SetPropertyStr(ctx, global, "clearTimeout", JS_NewCFunction(ctx, jsClearTimer, "clearTimeout", 1));
+    JS_SetPropertyStr(ctx, global, "clearInterval", JS_NewCFunction(ctx, jsClearTimer, "clearInterval", 1));
+    JS_SetPropertyStr(ctx, global, "atob", JS_NewCFunction(ctx, jsAtob, "atob", 1));
+    JS_SetPropertyStr(ctx, global, "btoa", JS_NewCFunction(ctx, jsBtoa, "btoa", 1));
+    JS_SetPropertyStr(ctx, global, "alert", JS_NewCFunction(ctx, jsWindowAlert, "alert", 1));
+    JS_SetPropertyStr(ctx, global, "confirm", JS_NewCFunction(ctx, jsWindowConfirm, "confirm", 1));
+    JS_SetPropertyStr(ctx, global, "prompt", JS_NewCFunction(ctx, jsWindowPrompt, "prompt", 2));
+    JS_SetPropertyStr(ctx, global, "scrollTo", JS_NewCFunction(ctx, jsWindowScrollTo, "scrollTo", 2));
+    JS_SetPropertyStr(ctx, global, "addEventListener", JS_NewCFunction(ctx, jsNodeAddEventListener, "addEventListener", 3));
+    JS_SetPropertyStr(ctx, global, "removeEventListener", JS_NewCFunction(ctx, jsNodeRemoveEventListener, "removeEventListener", 3));
 
-    // Internal native hooks for bootstrap
-    JS_SetPropertyStr(m_ctx, global, "__nnSetStyle", JS_NewCFunction(m_ctx, jsNativeSetStyle, "__nnSetStyle", 3));
-    JS_SetPropertyStr(m_ctx, global, "__nnGetStyle", JS_NewCFunction(m_ctx, jsNativeGetStyle, "__nnGetStyle", 2));
-    JS_SetPropertyStr(m_ctx, global, "__nnGetComputedStyle", JS_NewCFunction(m_ctx, jsNativeGetComputedStyle, "__nnGetComputedStyle", 2));
-    JS_SetPropertyStr(m_ctx, global, "__nnFetch", JS_NewCFunction(m_ctx, jsNativeFetch, "__nnFetch", 6));
-    JS_SetPropertyStr(m_ctx, global, "__nnCryptoRandomBytes", JS_NewCFunction(m_ctx, jsCryptoRandomBytes, "__nnCryptoRandomBytes", 1));
-    JS_SetPropertyStr(m_ctx, global, "__nnGetHref", JS_NewCFunction(m_ctx, jsLocationGetHref, "__nnGetHref", 0));
-    JS_SetPropertyStr(m_ctx, global, "__nnNavigate", JS_NewCFunction(m_ctx, jsLocationNavigate, "__nnNavigate", 1));
-    JS_SetPropertyStr(m_ctx, global, "__nnLocalGet", JS_NewCFunctionMagic(m_ctx, jsStorageGet, "__nnLocalGet", 1, JS_CFUNC_generic_magic, 1));
-    JS_SetPropertyStr(m_ctx, global, "__nnLocalSet", JS_NewCFunctionMagic(m_ctx, jsStorageSet, "__nnLocalSet", 2, JS_CFUNC_generic_magic, 1));
-    JS_SetPropertyStr(m_ctx, global, "__nnLocalRemove", JS_NewCFunctionMagic(m_ctx, jsStorageRemove, "__nnLocalRemove", 1, JS_CFUNC_generic_magic, 1));
-    JS_SetPropertyStr(m_ctx, global, "__nnLocalClear", JS_NewCFunctionMagic(m_ctx, jsStorageClear, "__nnLocalClear", 0, JS_CFUNC_generic_magic, 1));
-
-    // Hooda WebExtensions native hooks
-    JS_SetPropertyStr(m_ctx, global, "__nnExtStorageGet", JS_NewCFunction(m_ctx, jsExtStorageGet, "__nnExtStorageGet", 2));
-    JS_SetPropertyStr(m_ctx, global, "__nnExtStorageSet", JS_NewCFunction(m_ctx, jsExtStorageSet, "__nnExtStorageSet", 2));
-    JS_SetPropertyStr(m_ctx, global, "__nnExtStorageRemove", JS_NewCFunction(m_ctx, jsExtStorageRemove, "__nnExtStorageRemove", 2));
-    JS_SetPropertyStr(m_ctx, global, "__nnExtStorageClear", JS_NewCFunction(m_ctx, jsExtStorageClear, "__nnExtStorageClear", 1));
-    JS_SetPropertyStr(m_ctx, global, "__nnExtGetManifest", JS_NewCFunction(m_ctx, jsExtGetManifest, "__nnExtGetManifest", 1));
-    JS_SetPropertyStr(m_ctx, global, "__nnExtGetURL", JS_NewCFunction(m_ctx, jsExtGetURL, "__nnExtGetURL", 2));
-    JS_SetPropertyStr(m_ctx, global, "__nnExtGetI18n", JS_NewCFunction(m_ctx, jsExtGetI18n, "__nnExtGetI18n", 2));
-    JS_SetPropertyStr(m_ctx, global, "__nnExtTabsQuery", JS_NewCFunction(m_ctx, jsExtTabsQuery, "__nnExtTabsQuery", 0));
-    JS_SetPropertyStr(m_ctx, global, "__nnExtTabsCreate", JS_NewCFunction(m_ctx, jsExtTabsCreate, "__nnExtTabsCreate", 1));
+    // Internal native hooks for web standard bootstrap (NO extension hooks on normal pages!)
+    JS_SetPropertyStr(ctx, global, "__nnSetStyle", JS_NewCFunction(ctx, jsNativeSetStyle, "__nnSetStyle", 3));
+    JS_SetPropertyStr(ctx, global, "__nnGetStyle", JS_NewCFunction(ctx, jsNativeGetStyle, "__nnGetStyle", 2));
+    JS_SetPropertyStr(ctx, global, "__nnGetComputedStyle", JS_NewCFunction(ctx, jsNativeGetComputedStyle, "__nnGetComputedStyle", 2));
+    JS_SetPropertyStr(ctx, global, "__nnFetch", JS_NewCFunction(ctx, jsNativeFetch, "__nnFetch", 7));
+    JS_SetPropertyStr(ctx, global, "__nnCryptoRandomBytes", JS_NewCFunction(ctx, jsCryptoRandomBytes, "__nnCryptoRandomBytes", 1));
+    JS_SetPropertyStr(ctx, global, "__nnGetHref", JS_NewCFunction(ctx, jsLocationGetHref, "__nnGetHref", 0));
+    JS_SetPropertyStr(ctx, global, "__nnNavigate", JS_NewCFunction(ctx, jsLocationNavigate, "__nnNavigate", 1));
+    JS_SetPropertyStr(ctx, global, "__nnLocalGet", JS_NewCFunctionMagic(ctx, jsStorageGet, "__nnLocalGet", 1, JS_CFUNC_generic_magic, 1));
+    JS_SetPropertyStr(ctx, global, "__nnLocalSet", JS_NewCFunctionMagic(ctx, jsStorageSet, "__nnLocalSet", 2, JS_CFUNC_generic_magic, 1));
+    JS_SetPropertyStr(ctx, global, "__nnLocalRemove", JS_NewCFunctionMagic(ctx, jsStorageRemove, "__nnLocalRemove", 1, JS_CFUNC_generic_magic, 1));
+    JS_SetPropertyStr(ctx, global, "__nnLocalClear", JS_NewCFunctionMagic(ctx, jsStorageClear, "__nnLocalClear", 0, JS_CFUNC_generic_magic, 1));
 
     // Dynamic viewport getters on window
     const JSCFunctionListEntry winMetrics[] = {
@@ -1993,19 +2194,122 @@ void Runtime::installGlobals() {
         JS_CGETSET_MAGIC_DEF("pageXOffset", jsWindowMetrics, nullptr, 2),
         JS_CGETSET_MAGIC_DEF("pageYOffset", jsWindowMetrics, nullptr, 3),
     };
-    JS_SetPropertyFunctionList(m_ctx, global, winMetrics,
+    JS_SetPropertyFunctionList(ctx, global, winMetrics,
                                static_cast<int>(sizeof(winMetrics) / sizeof(winMetrics[0])));
 
-    JS_FreeValue(m_ctx, global);
+    JS_FreeValue(ctx, global);
 }
 
-void Runtime::installWebBootstrap() {
-    JSValue res = JS_Eval(m_ctx, kWebBootstrapJS, std::strlen(kWebBootstrapJS),
+void Runtime::installWebBootstrap(JSContext *ctx) {
+    JSValue res = JS_Eval(ctx, kWebBootstrapJS, std::strlen(kWebBootstrapJS),
                           "<nexus-bootstrap>", JS_EVAL_TYPE_GLOBAL);
     if (JS_IsException(res)) {
-        reportException(QStringLiteral("bootstrap"));
+        reportException(QStringLiteral("bootstrap"), ctx);
     }
-    JS_FreeValue(m_ctx, res);
+    JS_FreeValue(ctx, res);
+}
+
+void Runtime::installExtensionApi(JSContext *ctx, const QString &extId, bool allowTabs) {
+    if (!ctx || extId.isEmpty()) return;
+    JSValue factory = JS_Eval(ctx, kExtensionApiBootstrapJS, std::strlen(kExtensionApiBootstrapJS),
+                              "<hooda-ext-api>", JS_EVAL_TYPE_GLOBAL);
+    if (JS_IsException(factory)) {
+        reportException(QStringLiteral("ext-api-bootstrap"), ctx);
+        JS_FreeValue(ctx, factory);
+        return;
+    }
+
+    JSValue bridge = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, bridge, "storageGet", JS_NewCFunction(ctx, jsExtStorageGet, "storageGet", 1));
+    JS_SetPropertyStr(ctx, bridge, "storageSet", JS_NewCFunction(ctx, jsExtStorageSet, "storageSet", 1));
+    JS_SetPropertyStr(ctx, bridge, "storageRemove", JS_NewCFunction(ctx, jsExtStorageRemove, "storageRemove", 1));
+    JS_SetPropertyStr(ctx, bridge, "storageClear", JS_NewCFunction(ctx, jsExtStorageClear, "storageClear", 0));
+    JS_SetPropertyStr(ctx, bridge, "getManifest", JS_NewCFunction(ctx, jsExtGetManifest, "getManifest", 0));
+    JS_SetPropertyStr(ctx, bridge, "getURL", JS_NewCFunction(ctx, jsExtGetURL, "getURL", 1));
+    JS_SetPropertyStr(ctx, bridge, "getI18n", JS_NewCFunction(ctx, jsExtGetI18n, "getI18n", 1));
+    JS_SetPropertyStr(ctx, bridge, "hasPermission", JS_NewCFunction(ctx, jsExtHasPermission, "hasPermission", 1));
+    if (allowTabs) {
+        JS_SetPropertyStr(ctx, bridge, "tabsQuery", JS_NewCFunction(ctx, jsExtTabsQuery, "tabsQuery", 0));
+        JS_SetPropertyStr(ctx, bridge, "tabsCreate", JS_NewCFunction(ctx, jsExtTabsCreate, "tabsCreate", 1));
+    }
+
+    JSValue args[3] = {
+        qStringToJS(ctx, extId),
+        bridge,
+        JS_NewBool(ctx, allowTabs)
+    };
+    JSValue ret = JS_Call(ctx, factory, JS_UNDEFINED, 3, args);
+    if (JS_IsException(ret)) {
+        reportException(QStringLiteral("ext-api-init"), ctx);
+    }
+    JS_FreeValue(ctx, ret);
+    JS_FreeValue(ctx, args[0]);
+    JS_FreeValue(ctx, args[1]);
+    JS_FreeValue(ctx, args[2]);
+    JS_FreeValue(ctx, factory);
+}
+
+void Runtime::enableExtensionPopupApi(const QString &extId) {
+    if (extId.isEmpty()) return;
+    ensureInitialized();
+    if (!m_ctx || !m_mainOpaque) return;
+    m_mainOpaque->extensionId = extId;
+    m_mainOpaque->isPopup = true;
+    installExtensionApi(m_ctx, extId, true /*allowTabs*/);
+}
+
+JSContext *Runtime::ensureIsolatedWorld(const QString &extId) {
+    ensureInitialized();
+    auto it = m_isolatedWorlds.constFind(extId);
+    if (it != m_isolatedWorlds.cend() && it.value()) {
+        return it.value();
+    }
+    JSContext *isoCtx = createStandardContext(extId, false /*isPopup*/, true /*isContentScript*/);
+    installExtensionApi(isoCtx, extId, false /*allowTabs - Chrome forbids tabs.* in content scripts*/);
+    m_isolatedWorlds.insert(extId, isoCtx);
+    return isoCtx;
+}
+
+QVariant Runtime::evaluateContentScript(const QString &extId, const QString &filename, const QString &code) {
+    if (extId.isEmpty()) return QVariant();
+    JSContext *isoCtx = ensureIsolatedWorld(extId);
+    if (!isoCtx) return QVariant();
+
+    const QByteArray src = code.toUtf8();
+    const QByteArray fname = (filename.isEmpty() ? QStringLiteral("<content-script>") : filename).toUtf8();
+
+    const QString prevScriptUrl = m_currentScriptUrl;
+    m_currentScriptUrl = filename;
+    m_evalGuard.start();
+    m_evalGuardActive = true;
+    JSValue val = JS_Eval(isoCtx, src.constData(), static_cast<size_t>(src.size()),
+                          fname.constData(), JS_EVAL_TYPE_GLOBAL);
+    m_evalGuardActive = false;
+    m_currentScriptUrl = prevScriptUrl;
+
+    if (JS_IsException(val)) {
+        reportException(filename.isEmpty() ? QStringLiteral("<content-script>") : filename, isoCtx);
+        JS_FreeValue(isoCtx, val);
+        return QVariant();
+    }
+
+    QVariant result;
+    if (JS_IsBool(val)) {
+        result = (JS_ToBool(isoCtx, val) != 0);
+    } else if (JS_IsNumber(val)) {
+        double d = 0;
+        JS_ToFloat64(isoCtx, &d, val);
+        result = d;
+    } else if (JS_IsString(val)) {
+        result = jsToQString(isoCtx, val);
+    }
+    JS_FreeValue(isoCtx, val);
+
+    pumpMicrotasks();
+    if (m_part && m_part->document().handle()) {
+        static_cast<DOM::DocumentImpl *>(m_part->document().handle())->updateRendering();
+    }
+    return result;
 }
 
 void Runtime::clearTimersAndRequests() {
@@ -2014,8 +2318,8 @@ void Runtime::clearTimersAndRequests() {
             it.value().timer->stop();
             it.value().timer->deleteLater();
         }
-        if (m_ctx) {
-            JS_FreeValue(m_ctx, it.value().callback);
+        if (it.value().ctx) {
+            JS_FreeValue(it.value().ctx, it.value().callback);
         }
     }
     m_timers.clear();
@@ -2026,9 +2330,9 @@ void Runtime::clearTimersAndRequests() {
             fe->reply->abort();
             fe->reply->deleteLater();
         }
-        if (m_ctx) {
-            JS_FreeValue(m_ctx, fe->resolveFn);
-            JS_FreeValue(m_ctx, fe->rejectFn);
+        if (fe->ctx) {
+            JS_FreeValue(fe->ctx, fe->resolveFn);
+            JS_FreeValue(fe->ctx, fe->rejectFn);
         }
         delete fe;
     }
@@ -2037,8 +2341,8 @@ void Runtime::clearTimersAndRequests() {
 
 void Runtime::clearListeners() {
     for (const auto &rec : m_listeners) {
-        if (m_ctx) {
-            JS_FreeValue(m_ctx, rec.callback);
+        if (rec.ctx) {
+            JS_FreeValue(rec.ctx, rec.callback);
         }
     }
     m_listeners.clear();
@@ -2047,16 +2351,39 @@ void Runtime::clearListeners() {
 void Runtime::clear() {
     clearTimersAndRequests();
     clearListeners();
+    detachAllWrappedNodes();
     m_sessionStorage.clear();
 
+    for (auto it = m_isolatedWorlds.begin(); it != m_isolatedWorlds.end(); ++it) {
+        JSContext *isoCtx = it.value();
+        if (isoCtx) {
+            if (auto *op = opaqueFromCtx(isoCtx)) {
+                JS_FreeValue(isoCtx, op->documentObj);
+                op->documentObj = JS_UNDEFINED;
+                JS_FreeValue(isoCtx, op->nodeProto);
+                op->nodeProto = JS_UNDEFINED;
+            }
+            JS_FreeContext(isoCtx);
+        }
+    }
+    m_isolatedWorlds.clear();
+
     if (m_ctx) {
-        JS_FreeValue(m_ctx, m_documentObj);
-        m_documentObj = JS_UNDEFINED;
-        JS_FreeValue(m_ctx, m_nodeProto);
-        m_nodeProto = JS_UNDEFINED;
+        if (m_mainOpaque) {
+            JS_FreeValue(m_ctx, m_mainOpaque->documentObj);
+            m_mainOpaque->documentObj = JS_UNDEFINED;
+            JS_FreeValue(m_ctx, m_mainOpaque->nodeProto);
+            m_mainOpaque->nodeProto = JS_UNDEFINED;
+        }
         JS_FreeContext(m_ctx);
         m_ctx = nullptr;
+        m_mainOpaque = nullptr;
     }
+    for (ContextOpaque *op : m_contextOpaques) {
+        delete op;
+    }
+    m_contextOpaques.clear();
+
     if (m_rt) {
         JS_FreeRuntime(m_rt);
         m_rt = nullptr;
@@ -2064,20 +2391,31 @@ void Runtime::clear() {
 }
 
 JSValue Runtime::wrapNode(DOM::NodeImpl *node) {
-    if (!node || !m_ctx) return JS_NULL;
+    return wrapNodeInContext(m_ctx, node);
+}
+
+JSValue Runtime::wrapNodeInContext(JSContext *ctx, DOM::NodeImpl *node) {
+    if (!node || !ctx) return JS_NULL;
+    auto *op = opaqueFromCtx(ctx);
     if (node->nodeType() == DOM::Node::DOCUMENT_NODE) {
-        return JS_DupValue(m_ctx, m_documentObj);
+        return op ? JS_DupValue(ctx, op->documentObj) : JS_NULL;
     }
-    JSValue obj = JS_NewObjectClass(m_ctx, g_nodeClassId);
+    JSValue obj = JS_NewObjectClass(ctx, g_nodeClassId);
     if (JS_IsException(obj)) return obj;
     node->ref();
-    JS_SetOpaque(obj, node);
+    auto *w = new NodeWrapper();
+    w->rt = this;
+    w->node = node;
+    w->detached = false;
+    m_liveWrappers.insert(w);
+    JS_SetOpaque(obj, w);
     return obj;
 }
 
 DOM::NodeImpl *Runtime::unwrapNode(JSValueConst val) const {
-    if (!m_ctx || !JS_IsObject(val)) return nullptr;
-    return static_cast<DOM::NodeImpl *>(JS_GetOpaque(val, g_nodeClassId));
+    if (!JS_IsObject(val)) return nullptr;
+    auto *w = static_cast<NodeWrapper *>(JS_GetOpaque(val, g_nodeClassId));
+    return (w && !w->detached) ? w->node : nullptr;
 }
 
 void Runtime::pumpMicrotasks() {
@@ -2088,7 +2426,7 @@ void Runtime::pumpMicrotasks() {
         int r = JS_ExecutePendingJob(m_rt, &jobCtx);
         if (r == 0) break;
         if (r < 0) {
-            reportException(QStringLiteral("microtask"));
+            reportException(QStringLiteral("microtask"), jobCtx ? jobCtx : m_ctx);
             break;
         }
     }
@@ -2110,7 +2448,7 @@ QVariant Runtime::evaluate(const QString &filename, int /*baseLine*/, const QStr
     m_currentScriptUrl = prevScriptUrl;
 
     if (JS_IsException(val)) {
-        reportException(filename.isEmpty() ? QStringLiteral("<script>") : filename);
+        reportException(filename.isEmpty() ? QStringLiteral("<script>") : filename, m_ctx);
         JS_FreeValue(m_ctx, val);
         return QVariant();
     }
@@ -2180,42 +2518,43 @@ DOM::EventListener *Runtime::createHTMLEventHandler(const QString &sourceUrl,
     return new InlineEventListener(this, node, code, sourceUrl);
 }
 
-void Runtime::registerEventListener(DOM::NodeImpl *target, const QString &type,
+void Runtime::registerEventListener(JSContext *ctx, DOM::NodeImpl *target, const QString &type,
                                     JSValueConst callback, bool useCapture) {
-    if (!m_ctx || !target) return;
-    JSValue dup = JS_DupValue(m_ctx, callback);
+    if (!ctx || !target) return;
+    JSValue dup = JS_DupValue(ctx, callback);
     DOM::EventListener *domListener = nullptr;
-    auto *doc = docImplFromCtx(m_ctx);
+    auto *doc = docImplFromCtx(ctx);
     // Lifecycle events on document/window are dispatched directly via dispatchWindowEvent()
     // so we avoid double-firing with KHTML's internal DOM event table.
     const bool isWindowLifecycle = (target == doc &&
         (type == QLatin1String("DOMContentLoaded") || type == QLatin1String("load")));
     if (!isWindowLifecycle) {
-        domListener = new CallbackEventListener(this, target, dup);
+        domListener = new CallbackEventListener(this, ctx, target, dup);
         target->addEventListener(DOM::EventName::fromString(DOM::DOMString(type)), domListener, useCapture);
     }
 
     ListenerRecord rec;
     rec.target = target;
     rec.eventType = type;
+    rec.ctx = ctx;
     rec.callback = dup;
     rec.useCapture = useCapture;
     rec.domListener = domListener;
     m_listeners.append(rec);
 }
 
-void Runtime::unregisterEventListener(DOM::NodeImpl *target, const QString &type,
+void Runtime::unregisterEventListener(JSContext *ctx, DOM::NodeImpl *target, const QString &type,
                                       JSValueConst callback, bool useCapture) {
-    if (!m_ctx || !target) return;
+    if (!ctx || !target) return;
     for (int i = m_listeners.size() - 1; i >= 0; --i) {
         const auto &rec = m_listeners[i];
-        if (rec.target == target && rec.eventType == type && rec.useCapture == useCapture &&
+        if (rec.ctx == ctx && rec.target == target && rec.eventType == type && rec.useCapture == useCapture &&
             JS_VALUE_GET_PTR(rec.callback) == JS_VALUE_GET_PTR(callback)) {
             if (rec.domListener) {
                 target->removeEventListener(DOM::EventName::fromString(DOM::DOMString(type)),
                                             rec.domListener, useCapture);
             }
-            JS_FreeValue(m_ctx, rec.callback);
+            JS_FreeValue(ctx, rec.callback);
             m_listeners.removeAt(i);
         }
     }
@@ -2227,8 +2566,8 @@ static JSValue buildEventJSObject(JSContext *ctx, Runtime *rt, DOM::Event &evt) 
     JS_SetPropertyStr(ctx, ev, "bubbles", JS_NewBool(ctx, evt.bubbles()));
     JS_SetPropertyStr(ctx, ev, "cancelable", JS_NewBool(ctx, evt.cancelable()));
     JS_SetPropertyStr(ctx, ev, "defaultPrevented", JS_FALSE);
-    JS_SetPropertyStr(ctx, ev, "target", rt->wrapNode(evt.target().handle()));
-    JS_SetPropertyStr(ctx, ev, "currentTarget", rt->wrapNode(evt.currentTarget().handle()));
+    JS_SetPropertyStr(ctx, ev, "target", rt->wrapNodeInContext(ctx, evt.target().handle()));
+    JS_SetPropertyStr(ctx, ev, "currentTarget", rt->wrapNodeInContext(ctx, evt.currentTarget().handle()));
     const char *methods = "(function(e){ e.preventDefault=function(){this.defaultPrevented=true;}; e.stopPropagation=function(){this._stopped=true;}; })";
     JSValue fn = JS_Eval(ctx, methods, std::strlen(methods), "<ev>", JS_EVAL_TYPE_GLOBAL);
     if (!JS_IsException(fn)) {
@@ -2239,26 +2578,26 @@ static JSValue buildEventJSObject(JSContext *ctx, Runtime *rt, DOM::Event &evt) 
     return ev;
 }
 
-void Runtime::invokeListener(DOM::NodeImpl *target, JSValueConst callback, DOM::Event &evt) {
-    if (!m_ctx || !JS_IsFunction(m_ctx, callback)) return;
-    JSValue thisObj = target ? wrapNode(target) : JS_GetGlobalObject(m_ctx);
-    JSValue evObj = buildEventJSObject(m_ctx, this, evt);
+void Runtime::invokeListener(JSContext *ctx, DOM::NodeImpl *target, JSValueConst callback, DOM::Event &evt) {
+    if (!ctx || !JS_IsFunction(ctx, callback)) return;
+    JSValue thisObj = target ? wrapNodeInContext(ctx, target) : JS_GetGlobalObject(ctx);
+    JSValue evObj = buildEventJSObject(ctx, this, evt);
 
     m_evalGuard.start();
     m_evalGuardActive = true;
-    JSValue res = JS_Call(m_ctx, callback, thisObj, 1, &evObj);
+    JSValue res = JS_Call(ctx, callback, thisObj, 1, &evObj);
     m_evalGuardActive = false;
 
     if (JS_IsException(res)) {
-        reportException(QStringLiteral("eventListener"));
+        reportException(QStringLiteral("eventListener"), ctx);
     }
-    JSValue dp = JS_GetPropertyStr(m_ctx, evObj, "defaultPrevented");
-    if (JS_ToBool(m_ctx, dp)) evt.preventDefault();
-    JS_FreeValue(m_ctx, dp);
+    JSValue dp = JS_GetPropertyStr(ctx, evObj, "defaultPrevented");
+    if (JS_ToBool(ctx, dp)) evt.preventDefault();
+    JS_FreeValue(ctx, dp);
 
-    JS_FreeValue(m_ctx, res);
-    JS_FreeValue(m_ctx, evObj);
-    JS_FreeValue(m_ctx, thisObj);
+    JS_FreeValue(ctx, res);
+    JS_FreeValue(ctx, evObj);
+    JS_FreeValue(ctx, thisObj);
     pumpMicrotasks();
 }
 
@@ -2271,12 +2610,12 @@ void Runtime::invokeInlineHandler(DOM::NodeImpl *target, const QString &code,
     JSValue fn = JS_Eval(m_ctx, wrapped.constData(), static_cast<size_t>(wrapped.size()),
                          fname.constData(), JS_EVAL_TYPE_GLOBAL);
     if (JS_IsException(fn)) {
-        reportException(QStringLiteral("inlineHandler"));
+        reportException(QStringLiteral("inlineHandler"), m_ctx);
         JS_FreeValue(m_ctx, fn);
         return;
     }
 
-    JSValue thisObj = target ? wrapNode(target) : JS_GetGlobalObject(m_ctx);
+    JSValue thisObj = target ? wrapNodeInContext(m_ctx, target) : JS_GetGlobalObject(m_ctx);
     JSValue evObj = buildEventJSObject(m_ctx, this, evt);
 
     m_evalGuard.start();
@@ -2285,7 +2624,7 @@ void Runtime::invokeInlineHandler(DOM::NodeImpl *target, const QString &code,
     m_evalGuardActive = false;
 
     if (JS_IsException(res)) {
-        reportException(QStringLiteral("inlineHandler"));
+        reportException(QStringLiteral("inlineHandler"), m_ctx);
     } else if (JS_IsBool(res) && !JS_ToBool(m_ctx, res)) {
         evt.preventDefault();
     }
@@ -2304,30 +2643,38 @@ void Runtime::dispatchWindowEvent(const QString &eventName) {
     if (!m_ctx) return;
     auto *doc = docImplFromCtx(m_ctx);
     // Snapshot callbacks first in case a listener adds/removes listeners during iteration
-    QVector<JSValue> cbs;
+    struct PendingCb {
+        JSContext *ctx;
+        JSValue cb;
+    };
+    QVector<PendingCb> cbs;
     for (int i = 0; i < m_listeners.size(); ++i) {
-        if (m_listeners[i].eventType == eventName && m_listeners[i].target == doc) {
-            cbs.append(JS_DupValue(m_ctx, m_listeners[i].callback));
+        if (m_listeners[i].eventType == eventName && m_listeners[i].target == doc && m_listeners[i].ctx) {
+            cbs.append({ m_listeners[i].ctx, JS_DupValue(m_listeners[i].ctx, m_listeners[i].callback) });
         }
     }
-    JSValue global = JS_GetGlobalObject(m_ctx);
-    for (JSValue cb : cbs) {
-        JSValue ev = JS_NewObject(m_ctx);
-        JS_SetPropertyStr(m_ctx, ev, "type", qStringToJS(m_ctx, eventName));
-        JS_SetPropertyStr(m_ctx, ev, "target", JS_DupValue(m_ctx, m_documentObj));
-        JS_SetPropertyStr(m_ctx, ev, "currentTarget", JS_DupValue(m_ctx, global));
+    for (const auto &item : cbs) {
+        JSContext *ctx = item.ctx;
+        auto *op = opaqueFromCtx(ctx);
+        JSValue global = JS_GetGlobalObject(ctx);
+        JSValue ev = JS_NewObject(ctx);
+        JS_SetPropertyStr(ctx, ev, "type", qStringToJS(ctx, eventName));
+        JS_SetPropertyStr(ctx, ev, "target", op ? JS_DupValue(ctx, op->documentObj) : JS_NULL);
+        JS_SetPropertyStr(ctx, ev, "currentTarget", JS_DupValue(ctx, global));
         m_evalGuard.start();
         m_evalGuardActive = true;
-        JSValue r = JS_Call(m_ctx, cb, global, 1, &ev);
+        JSValue r = JS_Call(ctx, item.cb, global, 1, &ev);
         m_evalGuardActive = false;
-        if (JS_IsException(r)) reportException(eventName);
-        JS_FreeValue(m_ctx, r);
-        JS_FreeValue(m_ctx, ev);
-        JS_FreeValue(m_ctx, cb);
+        if (JS_IsException(r)) reportException(eventName, ctx);
+        JS_FreeValue(ctx, r);
+        JS_FreeValue(ctx, ev);
+        JS_FreeValue(ctx, global);
+        JS_FreeValue(ctx, item.cb);
     }
 
-    // Also invoke window.onload = fn when dispatching "load"
+    // Also invoke window.onload = fn on main page context when dispatching "load"
     if (eventName == QLatin1String("load")) {
+        JSValue global = JS_GetGlobalObject(m_ctx);
         JSValue onloadFn = JS_GetPropertyStr(m_ctx, global, "onload");
         if (JS_IsFunction(m_ctx, onloadFn)) {
             JSValue ev = JS_NewObject(m_ctx);
@@ -2336,22 +2683,22 @@ void Runtime::dispatchWindowEvent(const QString &eventName) {
             m_evalGuardActive = true;
             JSValue r = JS_Call(m_ctx, onloadFn, global, 1, &ev);
             m_evalGuardActive = false;
-            if (JS_IsException(r)) reportException(QStringLiteral("window.onload"));
+            if (JS_IsException(r)) reportException(QStringLiteral("window.onload"), m_ctx);
             JS_FreeValue(m_ctx, r);
             JS_FreeValue(m_ctx, ev);
         }
         JS_FreeValue(m_ctx, onloadFn);
+        JS_FreeValue(m_ctx, global);
     }
 
-    JS_FreeValue(m_ctx, global);
     pumpMicrotasks();
     if (doc) {
         doc->updateRendering();
     }
 }
 
-int Runtime::createTimer(JSValueConst callback, int delayMs, bool repeating) {
-    if (!m_ctx) return 0;
+int Runtime::createTimer(JSContext *ctx, JSValueConst callback, int delayMs, bool repeating) {
+    if (!ctx) return 0;
     const int id = m_nextTimerId++;
     auto *timer = new QTimer(this);
     timer->setSingleShot(!repeating);
@@ -2359,28 +2706,31 @@ int Runtime::createTimer(JSValueConst callback, int delayMs, bool repeating) {
 
     TimerEntry entry;
     entry.timer = timer;
-    entry.callback = JS_DupValue(m_ctx, callback);
+    entry.ctx = ctx;
+    entry.callback = JS_DupValue(ctx, callback);
     entry.repeating = repeating;
     m_timers.insert(id, entry);
 
     connect(timer, &QTimer::timeout, this, [this, id]() {
         if (!m_ctx || !m_timers.contains(id)) return;
         TimerEntry e = m_timers.value(id);
-        JSValue cb = JS_DupValue(m_ctx, e.callback);
+        JSContext *tctx = e.ctx;
+        if (!tctx) return;
+        JSValue cb = JS_DupValue(tctx, e.callback);
         if (!e.repeating) {
             cancelTimer(id);
         }
-        JSValue global = JS_GetGlobalObject(m_ctx);
+        JSValue global = JS_GetGlobalObject(tctx);
         m_evalGuard.start();
         m_evalGuardActive = true;
-        JSValue res = JS_Call(m_ctx, cb, global, 0, nullptr);
+        JSValue res = JS_Call(tctx, cb, global, 0, nullptr);
         m_evalGuardActive = false;
         if (JS_IsException(res)) {
-            reportException(QStringLiteral("timer"));
+            reportException(QStringLiteral("timer"), tctx);
         }
-        JS_FreeValue(m_ctx, res);
-        JS_FreeValue(m_ctx, global);
-        JS_FreeValue(m_ctx, cb);
+        JS_FreeValue(tctx, res);
+        JS_FreeValue(tctx, global);
+        JS_FreeValue(tctx, cb);
         pumpMicrotasks();
         if (m_part && m_part->document().handle()) {
             static_cast<DOM::DocumentImpl *>(m_part->document().handle())->updateRendering();
@@ -2398,33 +2748,135 @@ void Runtime::cancelTimer(int id) {
         e.timer->stop();
         e.timer->deleteLater();
     }
-    if (m_ctx) {
-        JS_FreeValue(m_ctx, e.callback);
+    if (e.ctx) {
+        JS_FreeValue(e.ctx, e.callback);
     }
 }
 
-void Runtime::startFetch(const QString &urlStr, const QString &method,
+void Runtime::startFetch(JSContext *ctx, const QString &urlStr, const QString &method,
                          const QString &headersJson, const QByteArray &body,
+                         const QString &credentials,
                          JSValueConst resolveFn, JSValueConst rejectFn) {
-    if (!m_ctx) return;
-    QUrl base = m_part ? m_part->url() : QUrl();
-    QUrl target = base.isValid() ? base.resolved(QUrl(urlStr)) : QUrl(urlStr);
+    if (!ctx) return;
+    static constexpr qsizetype kMaxFetchBytes = 32 * 1024 * 1024; // 32 MiB cap
+
+    auto rejectNow = [this, ctx](JSValueConst rej, const QString &reason) {
+        JSValue errArg = qStringToJS(ctx, reason);
+        JSValue ret = JS_Call(ctx, rej, JS_UNDEFINED, 1, &errArg);
+        if (JS_IsException(ret)) reportException(QStringLiteral("fetch"), ctx);
+        JS_FreeValue(ctx, ret);
+        JS_FreeValue(ctx, errArg);
+        pumpMicrotasks();
+    };
+
+    const QUrl base = m_part ? m_part->url() : QUrl();
+    const QUrl target = base.isValid() ? base.resolved(QUrl(urlStr)) : QUrl(urlStr);
+    if (!target.isValid()) {
+        rejectNow(rejectFn, QStringLiteral("Invalid URL"));
+        return;
+    }
+
+    const QString targetScheme = target.scheme().toLower();
+    const QString baseScheme = base.scheme().toLower();
+
+    // 1. Strict scheme allowlist: http, https, data; file ONLY when page itself is file://; NEVER qrc:
+    if (targetScheme == QLatin1String("data")) {
+        const QString raw = target.toString(QUrl::FullyEncoded);
+        const int comma = raw.indexOf(QLatin1Char(','));
+        if (comma < 5) {
+            rejectNow(rejectFn, QStringLiteral("Malformed data: URL"));
+            return;
+        }
+        const QString meta = raw.mid(5, comma - 5);
+        const bool isBase64 = meta.endsWith(QLatin1String(";base64"), Qt::CaseInsensitive);
+        QString mime = isBase64 ? meta.left(meta.length() - 7) : meta;
+        const int semi = mime.indexOf(QLatin1Char(';'));
+        if (semi >= 0) mime = mime.left(semi);
+        if (mime.isEmpty()) mime = QStringLiteral("text/plain;charset=US-ASCII");
+
+        const QByteArray payload = raw.mid(comma + 1).toLatin1();
+        const QByteArray decoded = isBase64 ? QByteArray::fromBase64(payload)
+                                            : QByteArray::fromPercentEncoding(payload);
+        if (decoded.size() > kMaxFetchBytes) {
+            rejectNow(rejectFn, QStringLiteral("Response exceeded 32 MB limit"));
+            return;
+        }
+        JSValue resObj = JS_NewObject(ctx);
+        JS_SetPropertyStr(ctx, resObj, "status", JS_NewInt32(ctx, 200));
+        JS_SetPropertyStr(ctx, resObj, "statusText", qStringToJS(ctx, QStringLiteral("OK")));
+        JS_SetPropertyStr(ctx, resObj, "url", qStringToJS(ctx, target.toString()));
+        JS_SetPropertyStr(ctx, resObj, "body", qStringToJS(ctx, QString::fromUtf8(decoded)));
+        JSValue hdrs = JS_NewObject(ctx);
+        JS_SetPropertyStr(ctx, hdrs, "content-type", qStringToJS(ctx, mime));
+        JS_SetPropertyStr(ctx, resObj, "headers", hdrs);
+        JSValue ret = JS_Call(ctx, resolveFn, JS_UNDEFINED, 1, &resObj);
+        if (JS_IsException(ret)) reportException(QStringLiteral("fetch"), ctx);
+        JS_FreeValue(ctx, ret);
+        JS_FreeValue(ctx, resObj);
+        pumpMicrotasks();
+        return;
+    }
+
+    const bool isHttp = (targetScheme == QLatin1String("http") || targetScheme == QLatin1String("https"));
+    const bool isAllowedLocalFile = (targetScheme == QLatin1String("file") && baseScheme == QLatin1String("file"));
+    if (!isHttp && !isAllowedLocalFile) {
+        rejectNow(rejectFn, QStringLiteral("Fetch blocked: URL scheme '%1:' is not allowed from '%2:'")
+                                .arg(targetScheme, baseScheme));
+        return;
+    }
+
+    // 2. Ad-block / declarativeNetRequest check for network fetches
+    if (isHttp && Hooda::ExtensionManager::instance().shouldBlockUrl(target)) {
+        rejectNow(rejectFn, QStringLiteral("Blocked by Hooda extension"));
+        return;
+    }
+
+    // 3. Same-origin / CORS calculation
+    const QString baseOrigin = originOfUrl(base);
+    const QString targetOrigin = originOfUrl(target);
+    const bool isCrossOrigin = isHttp && (baseOrigin == QLatin1String("null") || baseOrigin != targetOrigin);
 
     QNetworkRequest req(target);
+    req.setTransferTimeout(20000);
     req.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
                      QNetworkRequest::NoLessSafeRedirectPolicy);
     req.setHeader(QNetworkRequest::UserAgentHeader,
                   QStringLiteral("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Hooda/0.3"));
 
+    // 4. Credentials / cookies policy: omit cross-origin cookies by default
+    const bool sendCookies = (credentials == QLatin1String("include")) ||
+                             (credentials == QLatin1String("same-origin") && !isCrossOrigin);
+    if (!sendCookies) {
+        req.setAttribute(QNetworkRequest::CookieLoadControlAttribute, QNetworkRequest::Manual);
+        req.setAttribute(QNetworkRequest::CookieSaveControlAttribute, QNetworkRequest::Manual);
+    }
+
+    // 5. Filter forbidden request headers (Cookie, Host, Origin, Referer, Proxy-*, Sec-*, etc.)
     const QJsonDocument hdoc = QJsonDocument::fromJson(headersJson.toUtf8());
     if (hdoc.isObject()) {
         const QJsonObject ho = hdoc.object();
         for (auto it = ho.begin(); it != ho.end(); ++it) {
-            req.setRawHeader(it.key().toLatin1(), it.value().toString().toLatin1());
+            const QByteArray rawName = it.key().trimmed().toLatin1();
+            const QByteArray lowerName = rawName.toLower();
+            const QByteArray rawVal = it.value().toString().toLatin1();
+            if (rawName.isEmpty() || rawName.contains('\r') || rawName.contains('\n') ||
+                rawVal.contains('\r') || rawVal.contains('\n')) {
+                continue;
+            }
+            if (isForbiddenRequestHeader(lowerName)) {
+                continue;
+            }
+            req.setRawHeader(rawName, rawVal);
         }
     }
 
-    auto *nam = KIO::TransferJob::networkManager();
+    // Always stamp browser-controlled Origin header on cross-origin HTTP requests
+    if (isCrossOrigin) {
+        req.setRawHeader("Origin", baseOrigin.toLatin1());
+    }
+
+    // 6. Use private QNetworkAccessManager when in a private browsing window
+    auto *nam = m_part ? m_part->networkAccessManager() : KIO::TransferJob::networkManager();
     QNetworkReply *reply = nullptr;
     if (method == QLatin1String("POST")) reply = nam->post(req, body);
     else if (method == QLatin1String("PUT")) reply = nam->put(req, body);
@@ -2434,49 +2886,136 @@ void Runtime::startFetch(const QString &urlStr, const QString &method,
 
     auto *fe = new FetchEntry();
     fe->reply = reply;
-    fe->resolveFn = JS_DupValue(m_ctx, resolveFn);
-    fe->rejectFn = JS_DupValue(m_ctx, rejectFn);
+    fe->ctx = ctx;
+    fe->resolveFn = JS_DupValue(ctx, resolveFn);
+    fe->rejectFn = JS_DupValue(ctx, rejectFn);
     m_fetches.append(fe);
 
-    connect(reply, &QNetworkReply::finished, this, [this, fe]() {
+    // Stream response chunks and enforce 32 MiB response size cap
+    connect(reply, &QNetworkReply::readyRead, this, [fe]() {
+        if (!fe->reply || fe->tooLarge) return;
+        const QByteArray chunk = fe->reply->readAll();
+        if (fe->buffer.size() + chunk.size() > kMaxFetchBytes) {
+            fe->tooLarge = true;
+            fe->buffer.clear();
+            fe->reply->abort();
+            return;
+        }
+        fe->buffer.append(chunk);
+    });
+
+    connect(reply, &QNetworkReply::finished, this,
+            [this, fe, baseOrigin, baseScheme, isCrossOrigin, credentials]() {
         m_fetches.removeAll(fe);
         QNetworkReply *r = fe->reply;
-        if (!m_ctx || !r) {
+        JSContext *fctx = fe->ctx;
+        if (!m_ctx || !fctx || !r) {
             if (r) r->deleteLater();
             delete fe;
             return;
         }
 
-        const int status = r->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-        const QString statusText = r->attribute(QNetworkRequest::HttpReasonPhraseAttribute).toString();
-        const QByteArray data = r->readAll();
-
-        if (r->error() != QNetworkReply::NoError && status == 0) {
-            JSValue errArg = qStringToJS(m_ctx, r->errorString());
-            JSValue ret = JS_Call(m_ctx, fe->rejectFn, JS_UNDEFINED, 1, &errArg);
-            JS_FreeValue(m_ctx, ret);
-            JS_FreeValue(m_ctx, errArg);
-        } else {
-            JSValue resObj = JS_NewObject(m_ctx);
-            JS_SetPropertyStr(m_ctx, resObj, "status", JS_NewInt32(m_ctx, status > 0 ? status : 200));
-            JS_SetPropertyStr(m_ctx, resObj, "statusText", qStringToJS(m_ctx, statusText));
-            JS_SetPropertyStr(m_ctx, resObj, "url", qStringToJS(m_ctx, r->url().toString()));
-            JS_SetPropertyStr(m_ctx, resObj, "body", qStringToJS(m_ctx, QString::fromUtf8(data)));
-            JSValue hdrs = JS_NewObject(m_ctx);
-            for (const auto &pair : r->rawHeaderPairs()) {
-                JS_SetPropertyStr(m_ctx, hdrs, pair.first.toLower().constData(),
-                                  qStringToJS(m_ctx, QString::fromLatin1(pair.second)));
+        if (!fe->tooLarge) {
+            const QByteArray rem = r->readAll();
+            if (fe->buffer.size() + rem.size() > kMaxFetchBytes) {
+                fe->tooLarge = true;
+                fe->buffer.clear();
+            } else {
+                fe->buffer.append(rem);
             }
-            JS_SetPropertyStr(m_ctx, resObj, "headers", hdrs);
-
-            JSValue ret = JS_Call(m_ctx, fe->resolveFn, JS_UNDEFINED, 1, &resObj);
-            if (JS_IsException(ret)) reportException(QStringLiteral("fetch"));
-            JS_FreeValue(m_ctx, ret);
-            JS_FreeValue(m_ctx, resObj);
         }
 
-        JS_FreeValue(m_ctx, fe->resolveFn);
-        JS_FreeValue(m_ctx, fe->rejectFn);
+        const QUrl finalUrl = r->url();
+        const QString finalScheme = finalUrl.scheme().toLower();
+        const bool finalAllowed = (finalScheme == QLatin1String("http") || finalScheme == QLatin1String("https") ||
+                                   (finalScheme == QLatin1String("file") && baseScheme == QLatin1String("file")));
+
+        const int status = r->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        const QString statusText = r->attribute(QNetworkRequest::HttpReasonPhraseAttribute).toString();
+
+        auto callReject = [&](const QString &msg) {
+            JSValue errArg = qStringToJS(fctx, msg);
+            JSValue ret = JS_Call(fctx, fe->rejectFn, JS_UNDEFINED, 1, &errArg);
+            if (JS_IsException(ret)) reportException(QStringLiteral("fetch"), fctx);
+            JS_FreeValue(fctx, ret);
+            JS_FreeValue(fctx, errArg);
+        };
+
+        if (fe->tooLarge) {
+            callReject(QStringLiteral("Fetch failed: response exceeded 32 MB size limit"));
+        } else if (!finalAllowed) {
+            callReject(QStringLiteral("Fetch blocked: redirected to disallowed scheme '%1:'").arg(finalScheme));
+        } else if (r->error() != QNetworkReply::NoError && status == 0) {
+            callReject(r->errorString());
+        } else {
+            const bool finalCrossOrigin = (finalScheme == QLatin1String("http") || finalScheme == QLatin1String("https")) &&
+                                          (baseOrigin == QLatin1String("null") || baseOrigin != originOfUrl(finalUrl));
+            const bool enforceCors = isCrossOrigin || finalCrossOrigin;
+
+            bool corsOk = true;
+            QSet<QByteArray> exposedHeaders;
+            bool exposeAllNonForbidden = false;
+
+            if (enforceCors) {
+                const QString acao = QString::fromLatin1(r->rawHeader("Access-Control-Allow-Origin")).trimmed();
+                const QString acac = QString::fromLatin1(r->rawHeader("Access-Control-Allow-Credentials")).trimmed();
+                if (credentials == QLatin1String("include")) {
+                    corsOk = (!acao.isEmpty() && acao != QLatin1String("*") &&
+                              baseOrigin != QLatin1String("null") && acao == baseOrigin &&
+                              acac.compare(QLatin1String("true"), Qt::CaseInsensitive) == 0);
+                } else {
+                    corsOk = (acao == QLatin1String("*") ||
+                              (baseOrigin != QLatin1String("null") && acao == baseOrigin));
+                }
+
+                if (corsOk) {
+                    const QByteArray aceh = r->rawHeader("Access-Control-Expose-Headers");
+                    for (const QByteArray &tok : aceh.split(',')) {
+                        const QByteArray h = tok.trimmed().toLower();
+                        if (h == "*" && credentials != QLatin1String("include")) {
+                            exposeAllNonForbidden = true;
+                        } else if (!h.isEmpty()) {
+                            exposedHeaders.insert(h);
+                        }
+                    }
+                }
+            }
+
+            if (!corsOk) {
+                callReject(QStringLiteral("Blocked by CORS policy: No matching 'Access-Control-Allow-Origin' header"));
+            } else {
+                JSValue resObj = JS_NewObject(fctx);
+                JS_SetPropertyStr(fctx, resObj, "status", JS_NewInt32(fctx, status > 0 ? status : 200));
+                JS_SetPropertyStr(fctx, resObj, "statusText", qStringToJS(fctx, statusText));
+                JS_SetPropertyStr(fctx, resObj, "url", qStringToJS(fctx, finalUrl.toString()));
+                JS_SetPropertyStr(fctx, resObj, "body", qStringToJS(fctx, QString::fromUtf8(fe->buffer)));
+
+                JSValue hdrs = JS_NewObject(fctx);
+                for (const auto &pair : r->rawHeaderPairs()) {
+                    const QByteArray lowerName = pair.first.toLower();
+                    // NEVER expose Set-Cookie / Set-Cookie2 to JS (protects HttpOnly cookies)
+                    if (lowerName == "set-cookie" || lowerName == "set-cookie2") {
+                        continue;
+                    }
+                    if (enforceCors && !exposeAllNonForbidden &&
+                        !isCorsSafelistedResponseHeader(lowerName) &&
+                        !exposedHeaders.contains(lowerName)) {
+                        continue;
+                    }
+                    JS_SetPropertyStr(fctx, hdrs, lowerName.constData(),
+                                      qStringToJS(fctx, QString::fromLatin1(pair.second)));
+                }
+                JS_SetPropertyStr(fctx, resObj, "headers", hdrs);
+
+                JSValue ret = JS_Call(fctx, fe->resolveFn, JS_UNDEFINED, 1, &resObj);
+                if (JS_IsException(ret)) reportException(QStringLiteral("fetch"), fctx);
+                JS_FreeValue(fctx, ret);
+                JS_FreeValue(fctx, resObj);
+            }
+        }
+
+        JS_FreeValue(fctx, fe->resolveFn);
+        JS_FreeValue(fctx, fe->rejectFn);
         r->deleteLater();
         delete fe;
         pumpMicrotasks();
@@ -2487,19 +3026,20 @@ void Runtime::logConsole(const QString &level, const QString &text) {
     ConsoleHub::instance().emitLog(m_part, level, text);
 }
 
-void Runtime::reportException(const QString &contextLabel) {
-    if (!m_ctx) return;
-    JSValue exc = JS_GetException(m_ctx);
-    QString msg = jsToQString(m_ctx, exc);
+void Runtime::reportException(const QString &contextLabel, JSContext *ctx) {
+    JSContext *c = ctx ? ctx : m_ctx;
+    if (!c) return;
+    JSValue exc = JS_GetException(c);
+    QString msg = jsToQString(c, exc);
     if (JS_IsObject(exc)) {
-        JSValue stack = JS_GetPropertyStr(m_ctx, exc, "stack");
+        JSValue stack = JS_GetPropertyStr(c, exc, "stack");
         if (!JS_IsUndefined(stack) && !JS_IsException(stack)) {
-            const QString st = jsToQString(m_ctx, stack);
+            const QString st = jsToQString(c, stack);
             if (!st.isEmpty()) msg += QLatin1Char('\n') + st.left(300);
         }
-        JS_FreeValue(m_ctx, stack);
+        JS_FreeValue(c, stack);
     }
-    JS_FreeValue(m_ctx, exc);
+    JS_FreeValue(c, exc);
     logConsole(QStringLiteral("error"), QStringLiteral("[%1] %2").arg(contextLabel, msg));
 }
 

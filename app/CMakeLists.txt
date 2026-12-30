@@ -1,5 +1,7 @@
 set(NEONEXUS_APP_SRCS
     main.cpp
+    GpuAccel.h
+    GpuAccel.cpp
     BrowserWindow.h
     BrowserWindow.cpp
     Settings.h
@@ -47,4 +49,6 @@ target_link_libraries(neo-nexus PRIVATE
     Qt6::Gui
     Qt6::Widgets
     Qt6::Network
+    Qt6::OpenGL
+    Qt6::OpenGLWidgets
 )

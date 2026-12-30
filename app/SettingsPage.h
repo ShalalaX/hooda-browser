@@ -76,6 +76,8 @@ private:
     QComboBox *m_jsEngineCombo = nullptr;
     QCheckBox *m_jsEnabledCheck = nullptr;
     QCheckBox *m_autoImagesCheck = nullptr;
+    QCheckBox *m_hwAccelCheck = nullptr;
+    QLabel *m_gpuStatusLabel = nullptr;
 
     // Privacy
     QLabel *m_privacyStatus = nullptr;

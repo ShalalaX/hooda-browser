@@ -214,6 +214,12 @@ const ExtensionInfo *ExtensionManager::findById(const QString &id) const {
     return nullptr;
 }
 
+bool ExtensionManager::hasPermission(const QString &extId, const QString &permission) const {
+    const ExtensionInfo *ext = findById(extId);
+    if (!ext || !ext->enabled) return false;
+    return ext->permissions.contains(permission, Qt::CaseInsensitive);
+}
+
 bool ExtensionManager::parseManifest(const QString &rootDir, ExtensionInfo &outInfo, QString *errOut) const {
     const QString manifestPath = QDir(rootDir).filePath(QStringLiteral("manifest.json"));
     QFile f(manifestPath);
@@ -329,6 +335,14 @@ bool ExtensionManager::parseManifest(const QString &rootDir, ExtensionInfo &outI
 
 void ExtensionManager::loadDnrRules(const QString &rootDir, ExtensionInfo &info) const {
     info.blockRules.clear();
+    // Enforce manifest permission before activating network request blocking rules
+    const bool hasDnrPerm =
+        info.permissions.contains(QStringLiteral("declarativeNetRequest"), Qt::CaseInsensitive) ||
+        info.permissions.contains(QStringLiteral("declarativeNetRequestWithHostAccess"), Qt::CaseInsensitive) ||
+        info.permissions.contains(QStringLiteral("webRequestBlocking"), Qt::CaseInsensitive);
+    if (!hasDnrPerm) {
+        return;
+    }
     const QJsonObject dnr = info.rawManifest.value(QStringLiteral("declarative_net_request")).toObject();
     const QJsonArray resources = dnr.value(QStringLiteral("rule_resources")).toArray();
     for (const QJsonValue &resVal : resources) {
@@ -365,9 +379,18 @@ void ExtensionManager::loadDnrRules(const QString &rootDir, ExtensionInfo &info)
 }
 
 bool ExtensionManager::extractArchiveToDir(const QString &archivePath, const QString &destDir, QString *errOut) {
+    static constexpr quint16 kMaxZipEntries = 2048;
+    static constexpr qsizetype kMaxArchiveBytes = 64 * 1024 * 1024;       // 64 MiB compressed archive limit
+    static constexpr qsizetype kMaxSingleFileBytes = 32 * 1024 * 1024;    // 32 MiB per extracted file
+    static constexpr qsizetype kMaxTotalExtractBytes = 128 * 1024 * 1024; // 128 MiB total extracted size
+
     QFile f(archivePath);
     if (!f.open(QIODevice::ReadOnly)) {
         if (errOut) *errOut = QStringLiteral("Could not open archive: %1").arg(archivePath);
+        return false;
+    }
+    if (f.size() > kMaxArchiveBytes) {
+        if (errOut) *errOut = QStringLiteral("Archive exceeds the 64 MB maximum package size.");
         return false;
     }
     const QByteArray raw = f.readAll();
@@ -409,6 +432,10 @@ bool ExtensionManager::extractArchiveToDir(const QString &archivePath, const QSt
     }
 
     const quint16 entryCount = readLE16(buf + eocdPos + 10);
+    if (entryCount > kMaxZipEntries) {
+        if (errOut) *errOut = QStringLiteral("Archive contains too many entries (limit: %1).").arg(kMaxZipEntries);
+        return false;
+    }
     const quint32 cdSize = readLE32(buf + eocdPos + 12);
     const quint32 cdOffset = readLE32(buf + eocdPos + 16);
     if (static_cast<qsizetype>(cdOffset) + static_cast<qsizetype>(cdSize) > len) {
@@ -418,6 +445,7 @@ bool ExtensionManager::extractArchiveToDir(const QString &archivePath, const QSt
 
     QDir().mkpath(destDir);
     const QString canonicalDest = QDir(destDir).absolutePath();
+    qsizetype totalExtractedBytes = 0;
 
     qsizetype pos = cdOffset;
     for (quint16 e = 0; e < entryCount; ++e) {
@@ -449,6 +477,16 @@ bool ExtensionManager::extractArchiveToDir(const QString &archivePath, const QSt
             continue;
         }
 
+        // Guard against ZIP bombs via declared uncompressed size
+        if (static_cast<qsizetype>(uncompSize) > kMaxSingleFileBytes) {
+            if (errOut) *errOut = QStringLiteral("Archive entry '%1' exceeds the 32 MB single-file limit.").arg(entryName);
+            return false;
+        }
+        if (totalExtractedBytes + static_cast<qsizetype>(uncompSize) > kMaxTotalExtractBytes) {
+            if (errOut) *errOut = QStringLiteral("Archive exceeds the 128 MB total extracted size limit.");
+            return false;
+        }
+
         // Read local file header to locate compressed data start
         if (static_cast<qsizetype>(localOffset) + 30 > len) continue;
         if (buf[localOffset] != 0x50 || buf[localOffset + 1] != 0x4b ||
@@ -463,16 +501,22 @@ bool ExtensionManager::extractArchiveToDir(const QString &archivePath, const QSt
         QByteArray outBytes;
         if (method == 0) {
             // Stored (uncompressed)
+            if (static_cast<qsizetype>(compSize) > kMaxSingleFileBytes ||
+                totalExtractedBytes + static_cast<qsizetype>(compSize) > kMaxTotalExtractBytes) {
+                if (errOut) *errOut = QStringLiteral("Archive entry '%1' exceeds extraction size limits.").arg(entryName);
+                return false;
+            }
             outBytes = QByteArray(reinterpret_cast<const char *>(buf + dataStart), static_cast<int>(compSize));
         } else if (method == 8) {
-            // Deflate via zlib raw stream (-MAX_WBITS)
+            // Deflate via zlib raw stream (-MAX_WBITS) with strict streaming cap
             z_stream zs;
             std::memset(&zs, 0, sizeof(zs));
             if (inflateInit2(&zs, -MAX_WBITS) != Z_OK) {
                 if (errOut) *errOut = QStringLiteral("zlib inflateInit2 failed.");
                 return false;
             }
-            outBytes.resize(static_cast<int>(qMax<quint32>(uncompSize, 1)));
+            const qsizetype initialCap = qMin<qsizetype>(qMax<qsizetype>(uncompSize, 1), 1024 * 1024);
+            outBytes.resize(static_cast<int>(initialCap));
             zs.next_in = const_cast<Bytef *>(reinterpret_cast<const Bytef *>(buf + dataStart));
             zs.avail_in = compSize;
 
@@ -480,12 +524,23 @@ bool ExtensionManager::extractArchiveToDir(const QString &archivePath, const QSt
             qsizetype totalOut = 0;
             while (ret == Z_OK) {
                 if (totalOut >= outBytes.size()) {
-                    outBytes.resize(outBytes.size() * 2 + 4096);
+                    const qsizetype nextSize = qMin<qsizetype>(outBytes.size() * 2 + 4096, kMaxSingleFileBytes + 1);
+                    if (nextSize <= outBytes.size()) {
+                        inflateEnd(&zs);
+                        if (errOut) *errOut = QStringLiteral("Inflated entry '%1' exceeded 32 MB limit.").arg(entryName);
+                        return false;
+                    }
+                    outBytes.resize(static_cast<int>(nextSize));
                 }
                 zs.next_out = reinterpret_cast<Bytef *>(outBytes.data() + totalOut);
                 zs.avail_out = static_cast<uInt>(outBytes.size() - totalOut);
                 ret = inflate(&zs, Z_NO_FLUSH);
                 totalOut = static_cast<qsizetype>(zs.total_out);
+                if (totalOut > kMaxSingleFileBytes || totalExtractedBytes + totalOut > kMaxTotalExtractBytes) {
+                    inflateEnd(&zs);
+                    if (errOut) *errOut = QStringLiteral("Inflated entry '%1' exceeded extraction size limits.").arg(entryName);
+                    return false;
+                }
                 if (ret == Z_STREAM_END) break;
                 if (ret != Z_OK && ret != Z_BUF_ERROR) {
                     inflateEnd(&zs);
@@ -499,6 +554,7 @@ bool ExtensionManager::extractArchiveToDir(const QString &archivePath, const QSt
             continue; // Unsupported compression method
         }
 
+        totalExtractedBytes += outBytes.size();
         QDir().mkpath(QFileInfo(targetPath).absolutePath());
         QFile outFile(targetPath);
         if (!outFile.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
@@ -561,6 +617,70 @@ QString ExtensionManager::installFromFolder(const QString &dirPath, bool copyToM
     return info.id;
 }
 
+bool ExtensionManager::inspectPackage(const QString &archivePath, ExtensionInfo &outInfo, QString *errOut) const {
+    const QString stagingDir = storageRoot() + QStringLiteral("/inspect/") +
+                               QUuid::createUuid().toString(QUuid::Id128);
+    if (!extractArchiveToDir(archivePath, stagingDir, errOut)) {
+        QDir(stagingDir).removeRecursively();
+        return false;
+    }
+
+    QString sourceDir = stagingDir;
+    if (!QFile::exists(QDir(sourceDir).filePath(QStringLiteral("manifest.json")))) {
+        QDir d(sourceDir);
+        const QStringList subdirs = d.entryList(QDir::Dirs | QDir::NoDotAndDotDot);
+        if (subdirs.size() == 1 && QFile::exists(d.filePath(subdirs.first() + QStringLiteral("/manifest.json")))) {
+            sourceDir = d.filePath(subdirs.first());
+        }
+    }
+
+    const bool ok = parseManifest(sourceDir, outInfo, errOut);
+    QDir(stagingDir).removeRecursively();
+    return ok;
+}
+
+QString ExtensionManager::formatPermissionSummary(const ExtensionInfo &info, const QString &sourceHost) {
+    QStringList lines;
+    lines << QStringLiteral("Extension: %1 (v%2, Manifest V%3)")
+                 .arg(info.name, info.version, QString::number(info.manifestVersion));
+    if (!sourceHost.isEmpty()) {
+        lines << QStringLiteral("Source: %1").arg(sourceHost);
+    }
+    if (!info.description.isEmpty()) {
+        lines << QStringLiteral("Description: %1").arg(info.description.left(180));
+    }
+    lines << QString();
+    lines << QStringLiteral("Requested permissions:");
+    if (info.permissions.isEmpty()) {
+        lines << QStringLiteral("  • None");
+    } else {
+        for (const QString &p : info.permissions) {
+            lines << QStringLiteral("  • %1").arg(p);
+        }
+    }
+
+    QStringList sites = info.hostPermissions;
+    for (const auto &cs : info.contentScripts) {
+        for (const QString &m : cs.matches) {
+            if (!sites.contains(m)) sites.append(m);
+        }
+    }
+    lines << QString();
+    lines << QStringLiteral("Site access:");
+    if (sites.isEmpty()) {
+        lines << QStringLiteral("  • No automatic site access");
+    } else {
+        const int limit = qMin(sites.size(), 8);
+        for (int i = 0; i < limit; ++i) {
+            lines << QStringLiteral("  • %1").arg(sites[i]);
+        }
+        if (sites.size() > limit) {
+            lines << QStringLiteral("  • ... and %1 more").arg(sites.size() - limit);
+        }
+    }
+    return lines.join(QLatin1Char('\n'));
+}
+
 QString ExtensionManager::installFromPackage(const QString &archivePath, QString *errOut) {
     if (!m_loaded) loadInstalled();
 
@@ -576,17 +696,41 @@ QString ExtensionManager::installFromPackage(const QString &archivePath, QString
     return id;
 }
 
-bool ExtensionManager::isExtensionInstallUrl(const QUrl &url) {
+bool ExtensionManager::isTrustedStoreDownloadUrl(const QUrl &url) {
     if (!url.isValid()) return false;
-    const QString path = url.path().toLower();
-    if (path.endsWith(QLatin1String(".xpi")) || path.endsWith(QLatin1String(".crx"))) {
-        return true;
+    // Require HTTPS for all remote extension downloads
+    if (url.scheme().compare(QLatin1String("https"), Qt::CaseInsensitive) != 0) {
+        return false;
     }
     const QString host = url.host().toLower();
-    if (host == QLatin1String("addons.mozilla.org") && path.contains(QLatin1String("/downloads/file/"))) {
+    const QString path = url.path().toLower();
+    if (host == QLatin1String("addons.mozilla.org") || host == QLatin1String("addons.cdn.mozilla.net")) {
         return true;
     }
-    if (host == QLatin1String("clients2.google.com") && path.contains(QLatin1String("/service/update2/crx"))) {
+    if (host == QLatin1String("chromewebstore.google.com")) {
+        return true;
+    }
+    if (host == QLatin1String("chrome.google.com") && path.startsWith(QLatin1String("/webstore"))) {
+        return true;
+    }
+    if (host == QLatin1String("clients2.google.com") && path.startsWith(QLatin1String("/service/update2/crx"))) {
+        return true;
+    }
+    return false;
+}
+
+bool ExtensionManager::isExtensionInstallUrl(const QUrl &url) {
+    if (!isTrustedStoreDownloadUrl(url)) return false;
+    const QString host = url.host().toLower();
+    const QString path = url.path().toLower();
+    if (host == QLatin1String("addons.mozilla.org") &&
+        (path.contains(QLatin1String("/downloads/file/")) || path.endsWith(QLatin1String(".xpi")))) {
+        return true;
+    }
+    if (host == QLatin1String("addons.cdn.mozilla.net") && path.endsWith(QLatin1String(".xpi"))) {
+        return true;
+    }
+    if (host == QLatin1String("clients2.google.com") && path.startsWith(QLatin1String("/service/update2/crx"))) {
         return true;
     }
     return false;
@@ -629,28 +773,38 @@ static QString pickLocalizedJsonString(const QJsonValue &val) {
     return QString();
 }
 
-void ExtensionManager::downloadAndInstallPackage(const QUrl &pkgUrl, const QString &displayLabel) {
-    if (!pkgUrl.isValid()) {
-        Q_EMIT installFromUrlFinished(false, QString(), QStringLiteral("Invalid extension download URL."));
+void ExtensionManager::downloadAndInstallPackage(const QUrl &pkgUrl, const QString &displayLabel, bool requireConfirmation) {
+    if (!isTrustedStoreDownloadUrl(pkgUrl)) {
+        Q_EMIT installFromUrlFinished(
+            false, QString(),
+            QStringLiteral("Blocked: remote extension installs require HTTPS from Firefox Add-ons or Chrome Web Store."));
         return;
     }
     QNetworkRequest req(pkgUrl);
+    req.setTransferTimeout(25000);
     req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
     req.setHeader(QNetworkRequest::UserAgentHeader,
                   QStringLiteral("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Hooda/0.3"));
 
     QNetworkReply *reply = KIO::TransferJob::networkManager()->get(req);
-    connect(reply, &QNetworkReply::finished, this, [this, reply, displayLabel]() {
+    const QString sourceHost = pkgUrl.host();
+    connect(reply, &QNetworkReply::finished, this, [this, reply, displayLabel, sourceHost, requireConfirmation]() {
         reply->deleteLater();
         if (reply->error() != QNetworkReply::NoError) {
             Q_EMIT installFromUrlFinished(false, QString(),
                 QStringLiteral("Could not download %1: %2").arg(displayLabel, reply->errorString()));
             return;
         }
-        const QByteArray bytes = reply->readAll();
-        if (bytes.size() < 22) {
+        // Ensure final redirected destination remained HTTPS
+        if (reply->url().scheme().compare(QLatin1String("https"), Qt::CaseInsensitive) != 0) {
             Q_EMIT installFromUrlFinished(false, QString(),
-                QStringLiteral("Downloaded file for %1 was empty or invalid.").arg(displayLabel));
+                QStringLiteral("Blocked: extension download redirected to an insecure URL."));
+            return;
+        }
+        const QByteArray bytes = reply->readAll();
+        if (bytes.size() < 22 || bytes.size() > 64 * 1024 * 1024) {
+            Q_EMIT installFromUrlFinished(false, QString(),
+                QStringLiteral("Downloaded file for %1 was empty, invalid, or exceeded 64 MB.").arg(displayLabel));
             return;
         }
 
@@ -665,44 +819,80 @@ void ExtensionManager::downloadAndInstallPackage(const QUrl &pkgUrl, const QStri
         f.write(bytes);
         f.close();
 
-        QString err;
-        const QString id = installFromPackage(tmpPath, &err);
-        QFile::remove(tmpPath);
-        if (id.isEmpty()) {
-            Q_EMIT installFromUrlFinished(false, QString(), QStringLiteral("Install failed: %1").arg(err));
-        } else {
-            Q_EMIT installFromUrlFinished(true, id, QStringLiteral("Installed %1.").arg(id));
+        ExtensionInfo preview;
+        QString inspectErr;
+        if (!inspectPackage(tmpPath, preview, &inspectErr)) {
+            QFile::remove(tmpPath);
+            Q_EMIT installFromUrlFinished(false, QString(), QStringLiteral("Invalid extension package: %1").arg(inspectErr));
+            return;
         }
+
+        if (requireConfirmation) {
+            Q_EMIT packageReadyForConfirmation(tmpPath, preview, sourceHost);
+            return;
+        }
+
+        commitPendingPackage(tmpPath);
     });
 }
 
-void ExtensionManager::installFromUrl(const QUrl &url) {
+void ExtensionManager::commitPendingPackage(const QString &tempPath) {
+    if (tempPath.isEmpty() || !QFile::exists(tempPath)) {
+        Q_EMIT installFromUrlFinished(false, QString(), QStringLiteral("Pending extension package no longer exists."));
+        return;
+    }
+    QString err;
+    const QString id = installFromPackage(tempPath, &err);
+    QFile::remove(tempPath);
+    if (id.isEmpty()) {
+        Q_EMIT installFromUrlFinished(false, QString(), QStringLiteral("Install failed: %1").arg(err));
+    } else {
+        Q_EMIT installFromUrlFinished(true, id, QStringLiteral("Installed %1.").arg(id));
+    }
+}
+
+void ExtensionManager::discardPendingPackage(const QString &tempPath) {
+    if (!tempPath.isEmpty() && QFile::exists(tempPath)) {
+        QFile::remove(tempPath);
+    }
+    Q_EMIT installFromUrlFinished(false, QString(), QStringLiteral("Extension install cancelled."));
+}
+
+void ExtensionManager::installFromUrl(const QUrl &url, bool requireConfirmation) {
     const QString raw = url.toString().trimmed();
     if (raw.isEmpty()) {
-        Q_EMIT installFromUrlFinished(false, QString(), QStringLiteral("Enter a store or package URL."));
+        Q_EMIT installFromUrlFinished(false, QString(), QStringLiteral("Enter a store URL or Chrome extension ID."));
         return;
     }
 
-    // 1. Chrome Web Store URL or 32-char extension ID -> official CRX3 download endpoint
+    // 1. Chrome Web Store HTTPS URL or 32-char extension ID -> official HTTPS CRX3 download endpoint
+    const bool isRawChromeId = QRegularExpression(QStringLiteral("^[a-p]{32}$")).match(raw).hasMatch();
+    if (!isRawChromeId && url.scheme().compare(QLatin1String("https"), Qt::CaseInsensitive) != 0) {
+        Q_EMIT installFromUrlFinished(
+            false, QString(),
+            QStringLiteral("Blocked: remote extension installs require HTTPS."));
+        return;
+    }
+
     const QString chromeId = extractChromeStoreId(raw);
     if (!chromeId.isEmpty()) {
         const QUrl crxUrl(QStringLiteral(
             "https://clients2.google.com/service/update2/crx?response=redirect&acceptformat=crx2,crx3&prodversion=131.0&x=id%3D%1%26uc")
             .arg(chromeId));
-        downloadAndInstallPackage(crxUrl, QStringLiteral("Chrome extension %1").arg(chromeId));
+        downloadAndInstallPackage(crxUrl, QStringLiteral("Chrome extension %1").arg(chromeId), requireConfirmation);
         return;
     }
 
-    // 2. Firefox Add-ons (AMO) detail page -> query AMO v5 API for latest signed .xpi URL
+    // 2. Firefox Add-ons (AMO) HTTPS detail page -> query AMO v5 API for latest signed .xpi URL
     const QString amoSlug = extractFirefoxAmoSlug(raw);
-    if (!amoSlug.isEmpty()) {
+    if (!amoSlug.isEmpty() && url.host().compare(QLatin1String("addons.mozilla.org"), Qt::CaseInsensitive) == 0) {
         const QUrl apiUrl(QStringLiteral("https://addons.mozilla.org/api/v5/addons/addon/%1/")
                               .arg(QString::fromUtf8(QUrl::toPercentEncoding(amoSlug))));
         QNetworkRequest req(apiUrl);
         req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
         req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("Hooda/0.3"));
         QNetworkReply *reply = KIO::TransferJob::networkManager()->get(req);
-        connect(reply, &QNetworkReply::finished, this, [this, reply, amoSlug]() {
+        connect(reply, &QNetworkReply::finished, this, [this, reply, amoSlug, requireConfirmation]() {
             reply->deleteLater();
             if (reply->error() != QNetworkReply::NoError) {
                 Q_EMIT installFromUrlFinished(false, QString(),
@@ -718,13 +908,19 @@ void ExtensionManager::installFromUrl(const QUrl &url) {
                     QStringLiteral("No downloadable .xpi file found for '%1'.").arg(amoSlug));
                 return;
             }
-            downloadAndInstallPackage(QUrl(xpiUrl), amoSlug);
+            downloadAndInstallPackage(QUrl(xpiUrl), amoSlug, requireConfirmation);
         });
         return;
     }
 
-    // 3. Direct .xpi / .crx / .zip URL (e.g. GitHub Releases or AMO file download link)
-    downloadAndInstallPackage(url, url.fileName().isEmpty() ? raw : url.fileName());
+    // 3. Direct trusted HTTPS store package URL only (AMO / Chrome Web Store)
+    if (!isTrustedStoreDownloadUrl(url)) {
+        Q_EMIT installFromUrlFinished(
+            false, QString(),
+            QStringLiteral("Blocked: remote installs are only allowed over HTTPS from Firefox Add-ons or Chrome Web Store. Use 'Install local file' for local packages."));
+        return;
+    }
+    downloadAndInstallPackage(url, url.fileName().isEmpty() ? raw : url.fileName(), requireConfirmation);
 }
 
 void ExtensionManager::searchFirefoxStore(const QString &query) {
@@ -986,7 +1182,7 @@ int ExtensionManager::injectIntoPart(KHTMLPart *part, const QUrl &url) {
                 }
             }
 
-            // 2. Inject JS files inside NexusJS with scoped chrome/browser APIs
+            // 2. Inject JS files inside an isolated QuickJS world (separate JSContext per extension)
             if (rt) {
                 for (const QString &jsRel : rule.jsFiles) {
                     QFile jf(QDir(ext.rootPath).filePath(jsRel));
@@ -994,19 +1190,7 @@ int ExtensionManager::injectIntoPart(KHTMLPart *part, const QUrl &url) {
                     const QString jsCode = QString::fromUtf8(jf.readAll());
                     if (jsCode.isEmpty()) continue;
 
-                    QString escapedId = ext.id;
-                    escapedId.replace(QLatin1Char('\\'), QStringLiteral("\\\\"));
-                    escapedId.replace(QLatin1Char('\''), QStringLiteral("\\'"));
-
-                    const QString wrapped = QStringLiteral(
-                        "(function(){\n"
-                        "  const chrome = globalThis.__nnCreateExtensionApi('%1');\n"
-                        "  const browser = chrome;\n"
-                        "  %2\n"
-                        "})();\n"
-                    ).arg(escapedId, jsCode);
-
-                    rt->evaluate(QStringLiteral("hooda-ext://%1/%2").arg(ext.id, jsRel), 1, wrapped);
+                    rt->evaluateContentScript(ext.id, QStringLiteral("hooda-ext://%1/%2").arg(ext.id, jsRel), jsCode);
                     extInjected = true;
                 }
             }
@@ -1045,22 +1229,14 @@ QString ExtensionManager::buildPopupDocumentHtml(const QString &extId, QUrl *bas
     const ExtensionInfo *ext = findById(extId);
     if (!ext) return QString();
 
-    QString escapedId = ext->id;
-    escapedId.replace(QLatin1Char('\\'), QStringLiteral("\\\\"));
-    escapedId.replace(QLatin1Char('\''), QStringLiteral("\\'"));
-
-    const QString apiBootstrap = QStringLiteral(
-        "<script>window.chrome = window.browser = globalThis.__nnCreateExtensionApi('%1');</script>"
-    ).arg(escapedId);
-
     if (ext->actionPopup.isEmpty()) {
         if (baseUrlOut) *baseUrlOut = QUrl::fromLocalFile(ext->rootPath + QLatin1Char('/'));
         return QStringLiteral(
-            "<!DOCTYPE html><html><head><meta charset='utf-8'>%1"
+            "<!DOCTYPE html><html><head><meta charset='utf-8'>"
             "<style>body{font-family:sans-serif;padding:14px;background:#0f172a;color:#e2e8f0;margin:0;}"
             "h3{margin:0 0 6px;color:#38bdf8;}p{margin:0;font-size:13px;color:#94a3b8;}</style></head>"
-            "<body><h3>%2</h3><p>Version %3 (MV%4) — Active in Hooda</p></body></html>"
-        ).arg(apiBootstrap, ext->name.toHtmlEscaped(), ext->version.toHtmlEscaped(), QString::number(ext->manifestVersion));
+            "<body><h3>%1</h3><p>Version %2 (MV%3) — Active in Hooda</p></body></html>"
+        ).arg(ext->name.toHtmlEscaped(), ext->version.toHtmlEscaped(), QString::number(ext->manifestVersion));
     }
 
     const QString popupFullPath = QDir(ext->rootPath).filePath(ext->actionPopup);
@@ -1074,14 +1250,7 @@ QString ExtensionManager::buildPopupDocumentHtml(const QString &extId, QUrl *bas
             .arg(ext->actionPopup.toHtmlEscaped());
     }
 
-    QString html = QString::fromUtf8(pf.readAll());
-    const int headPos = html.indexOf(QStringLiteral("<head>"), 0, Qt::CaseInsensitive);
-    if (headPos >= 0) {
-        html.insert(headPos + 6, apiBootstrap);
-    } else {
-        html.prepend(apiBootstrap);
-    }
-    return html;
+    return QString::fromUtf8(pf.readAll());
 }
 
 QJsonObject ExtensionManager::readStorageFile(const QString &extId) const {

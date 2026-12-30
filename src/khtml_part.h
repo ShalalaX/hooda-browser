@@ -48,6 +48,7 @@ class KHTMLFindBar;
 class KHTMLSettings;
 class KJavaAppletContext;
 class KJSErrorDlg;
+class QNetworkAccessManager;
 
 namespace DOM
 {
@@ -1935,6 +1936,11 @@ public: // So we don't end up having to add 50 more friends
     {
         return d;
     }
+
+    /** Hooda private-window browsing isolation */
+    bool isPrivateBrowsing() const;
+    void setPrivateBrowsing(bool enable, QNetworkAccessManager *privateNam = nullptr);
+    QNetworkAccessManager *networkAccessManager() const;
 };
 
 #endif

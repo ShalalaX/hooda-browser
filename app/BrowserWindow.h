@@ -10,6 +10,7 @@ class QAction;
 class QDockWidget;
 class QLabel;
 class QLineEdit;
+class QNetworkAccessManager;
 class QPlainTextEdit;
 class QProgressBar;
 class QPushButton;
@@ -26,7 +27,7 @@ class BrowserWindow : public QMainWindow {
     Q_OBJECT
 public:
     explicit BrowserWindow(const QUrl &initialUrl = QUrl(), bool privateMode = false, QWidget *parent = nullptr);
-    ~BrowserWindow() override = default;
+    ~BrowserWindow() override;
 
     KHTMLPart *createTab(const QUrl &url = QUrl());
     KHTMLPart *currentPart() const;
@@ -82,6 +83,8 @@ private:
     void openExtensionPopup(const QString &extId, QWidget *anchor);
 
     bool m_privateMode = false;
+    QNetworkAccessManager *m_privateNam = nullptr;
+    quintptr m_registeredPrivateWinId = 0;
     QUrl m_currentDisplayUrl;
 
     QWidget *m_tabStrip = nullptr;

@@ -6,11 +6,11 @@
 
 #include <QByteArray>
 #include <QDateTime>
+#include <QNetworkAccessManager>
 #include <QPointer>
 #include <QStringList>
 #include <QUrl>
 
-class QNetworkAccessManager;
 class QNetworkReply;
 
 namespace KIO {
@@ -105,7 +105,13 @@ public:
     bool suspend() override;
     bool resume() override;
 
+    void setNetworkManager(QNetworkAccessManager *nam);
+
     static QNetworkAccessManager *networkManager();
+    static QNetworkAccessManager *createPrivateNetworkManager(QObject *parent = nullptr);
+    static void registerPrivateWindow(quintptr winId, QNetworkAccessManager *nam);
+    static void unregisterPrivateWindow(quintptr winId);
+    static QNetworkAccessManager *networkManagerForWindow(quintptr winId);
     static SslHostInfo sslInfoForHost(const QString &host);
 
 Q_SIGNALS:
@@ -128,6 +134,7 @@ protected:
     bool m_mimetypeEmitted = false;
     QString m_mimetype;
     QUrl m_redirectUrl;
+    QPointer<QNetworkAccessManager> m_customNam;
     QPointer<QNetworkReply> m_reply;
 };
 

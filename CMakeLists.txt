@@ -14,7 +14,7 @@ endif()
 find_package(Perl REQUIRED)
 find_program(GPERF_EXECUTABLE gperf REQUIRED)
 
-find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets Network PrintSupport Xml Core5Compat)
+find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets Network PrintSupport Xml Core5Compat OpenGL OpenGLWidgets)
 find_package(JPEG REQUIRED)
 find_package(GIF REQUIRED)
 find_package(PNG REQUIRED)

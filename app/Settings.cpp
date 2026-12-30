@@ -46,6 +46,7 @@ void BrowserSettings::load() {
     m_searchEngineId = s.value(QStringLiteral("search/engineId"), QStringLiteral("ddg_html")).toString();
     m_customSearchTemplate = s.value(QStringLiteral("search/customTemplate"), QStringLiteral("https://html.duckduckgo.com/html/?q=%s")).toString();
     m_jsEngine = static_cast<JsEngine>(s.value(QStringLiteral("engine/jsEngine"), 0).toInt());
+    m_hardwareAcceleration = s.value(QStringLiteral("engine/hardwareAcceleration"), true).toBool();
     m_jsEnabled = s.value(QStringLiteral("content/javascriptEnabled"), true).toBool();
     m_autoLoadImages = s.value(QStringLiteral("content/autoLoadImages"), true).toBool();
     m_defaultZoom = s.value(QStringLiteral("content/defaultZoom"), 100).toInt();
@@ -85,6 +86,7 @@ void BrowserSettings::save() {
     s.setValue(QStringLiteral("search/engineId"), m_searchEngineId);
     s.setValue(QStringLiteral("search/customTemplate"), m_customSearchTemplate);
     s.setValue(QStringLiteral("engine/jsEngine"), static_cast<int>(m_jsEngine));
+    s.setValue(QStringLiteral("engine/hardwareAcceleration"), m_hardwareAcceleration);
     s.setValue(QStringLiteral("content/javascriptEnabled"), m_jsEnabled);
     s.setValue(QStringLiteral("content/autoLoadImages"), m_autoLoadImages);
     s.setValue(QStringLiteral("content/defaultZoom"), m_defaultZoom);

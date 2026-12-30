@@ -909,6 +909,9 @@ bool KHTMLPart::openUrl(const QUrl &url)
         d->m_job = KIO::get(url, KIO::NoReload, KIO::HideProgressInfo);
         d->m_job->addMetaData("cache", KIO::getCacheControlString(d->m_cachePolicy));
     }
+    if (d->m_privateBrowsing) {
+        d->m_job->setNetworkManager(networkAccessManager());
+    }
 
     if (widget()) {
         KJobWidgets::setWindow(d->m_job, widget()->topLevelWidget());
@@ -7710,6 +7713,43 @@ bool KHTMLPart::inProgress() const
     }
 
     return d->m_submitForm || !d->m_redirectURL.isEmpty() || d->m_redirectionTimer.isActive() || d->m_job;
+}
+
+bool KHTMLPart::isPrivateBrowsing() const
+{
+    return d && d->m_privateBrowsing;
+}
+
+void KHTMLPart::setPrivateBrowsing(bool enable, QNetworkAccessManager *privateNam)
+{
+    if (!d) {
+        return;
+    }
+    d->m_privateBrowsing = enable;
+    if (enable) {
+        if (privateNam) {
+            d->m_privateNam = privateNam;
+            d->m_ownsPrivateNam = false;
+        } else if (!d->m_privateNam) {
+            d->m_privateNam = KIO::TransferJob::createPrivateNetworkManager(this);
+            d->m_ownsPrivateNam = true;
+        }
+    } else {
+        d->m_privateNam = nullptr;
+        d->m_ownsPrivateNam = false;
+    }
+}
+
+QNetworkAccessManager *KHTMLPart::networkAccessManager() const
+{
+    if (d && d->m_privateBrowsing) {
+        if (!d->m_privateNam) {
+            d->m_privateNam = KIO::TransferJob::createPrivateNetworkManager(const_cast<KHTMLPart *>(this));
+            d->m_ownsPrivateNam = true;
+        }
+        return d->m_privateNam.data();
+    }
+    return KIO::TransferJob::networkManager();
 }
 
 using namespace KParts;
