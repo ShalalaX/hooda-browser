@@ -99,6 +99,13 @@ void RenderGrid::addChildToFlow(RenderObject *newChild, RenderObject *beforeChil
 {
     setChildrenInline(false);
 
+    while (beforeChild && beforeChild->parent() && beforeChild->parent() != this) {
+        beforeChild = beforeChild->parent();
+    }
+    if (beforeChild && beforeChild->parent() != this) {
+        beforeChild = nullptr;
+    }
+
     if (newChild->isPositioned()) {
         RenderContainer::addChild(newChild, beforeChild);
         return;

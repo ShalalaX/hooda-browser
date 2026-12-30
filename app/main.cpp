@@ -634,9 +634,32 @@ body { margin: 0; padding: 0; background: #ffffff; }
             std::fprintf(stderr, "FAIL: Disabled extension still blocked URL\n");
             return 1;
         }
+        // Verify store URL parsing (Firefox Add-ons AMO, Chrome Web Store, and direct .xpi/.crx links)
+        if (Hooda::ExtensionManager::extractChromeStoreId(
+                QStringLiteral("https://chromewebstore.google.com/detail/ublock-origin/cjpalhdlnbpafiamejdnhcphjbkeiagm")) !=
+                QLatin1String("cjpalhdlnbpafiamejdnhcphjbkeiagm") ||
+            Hooda::ExtensionManager::extractFirefoxAmoSlug(
+                QStringLiteral("https://addons.mozilla.org/en-US/firefox/addon/ublock-origin/")) !=
+                QLatin1String("ublock-origin") ||
+            !Hooda::ExtensionManager::isExtensionInstallUrl(
+                QUrl(QStringLiteral("https://github.com/gorhill/uBlock/releases/download/1.78.2/uBlock0_1.78.2.firefox.signed.xpi"))) ||
+            !Hooda::ExtensionManager::isExtensionInstallUrl(
+                QUrl(QStringLiteral("https://github.com/gorhill/uBlock/releases/download/1.78.2/uBlock0_1.78.2.chromium.crx")))) {
+            std::fprintf(stderr, "FAIL: Extension store URL parser check failed\n");
+            return 1;
+        }
+
+        // Verify <iframe> loads cleanly without crashing KHTMLPart::createPart/connectToChildPart
+        part->begin(QUrl(QStringLiteral("about:hooda-iframe-test")));
+        part->write(QStringLiteral("<!DOCTYPE html><html><body><div id='wrap'>Before</div><iframe id='fr' src='about:blank' width='200' height='80'></iframe></body></html>"));
+        part->end();
+        app.processEvents();
+        part->view()->layout();
+        app.processEvents();
+
         extMgr.removeExtension(extId);
         extMgr.setStorageRoot(prevRoot);
-        std::printf("PASS: Hooda WebExtensions Engine (MV3 manifest, CSS+JS injection, chrome/browser.storage, i18n, declarativeNetRequest blocking)\n");
+        std::printf("PASS: Hooda WebExtensions Engine (MV3 manifest, CSS+JS injection, chrome/browser.storage, i18n, DNR blocking, AMO/Chrome Store URLs, <iframe> safety)\n");
     }
 
     // 8. Verify about:settings tab opens cleanly (including About Hooda portrait & Extensions section)

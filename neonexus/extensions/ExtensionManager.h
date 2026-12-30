@@ -55,6 +55,17 @@ struct ExtensionInfo {
     QJsonObject rawManifest;
 };
 
+struct StoreExtensionItem {
+    QString slug;
+    QString name;
+    QString summary;
+    QString version;
+    QString downloadUrl;
+    QString pageUrl;
+    QString source;
+    int users = 0;
+};
+
 // Hooda WebExtensions Engine v1
 // Natively translates & runs Chrome (MV2/MV3, .crx/.zip/unpacked) and
 // Firefox (MV2/MV3, .xpi/.zip/unpacked) WebExtensions on KHTML + NexusJS (QuickJS-ng).
@@ -80,6 +91,15 @@ public:
     // Install from a packaged .zip, .xpi (Firefox), or .crx (Chrome CRX2/CRX3) archive
     // Returns extension id on success, or empty string on error.
     QString installFromPackage(const QString &archivePath, QString *errOut = nullptr);
+
+    // Async install from Firefox Add-ons URL, Chrome Web Store URL, or direct .xpi/.crx/.zip URL
+    void installFromUrl(const QUrl &url);
+    static bool isExtensionInstallUrl(const QUrl &url);
+    static QString extractChromeStoreId(const QString &input);
+    static QString extractFirefoxAmoSlug(const QString &input);
+
+    // Async search against Mozilla's public Firefox Add-ons (AMO) catalog
+    void searchFirefoxStore(const QString &query);
 
     bool setExtensionEnabled(const QString &id, bool enabled);
     bool removeExtension(const QString &id);
@@ -122,9 +142,12 @@ public:
 Q_SIGNALS:
     void extensionsChanged();
     void requestBlocked(const QString &extId, const QUrl &url);
+    void installFromUrlFinished(bool ok, const QString &extId, const QString &message);
+    void storeSearchFinished(const QVector<Hooda::StoreExtensionItem> &results, const QString &error);
 
 private:
     explicit ExtensionManager(QObject *parent = nullptr);
+    void downloadAndInstallPackage(const QUrl &pkgUrl, const QString &displayLabel);
 
     bool parseManifest(const QString &rootDir, ExtensionInfo &outInfo, QString *errOut) const;
     void loadDnrRules(const QString &rootDir, ExtensionInfo &info) const;

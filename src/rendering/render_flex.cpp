@@ -118,6 +118,13 @@ void RenderFlex::addChildToFlow(RenderObject *newChild, RenderObject *beforeChil
 {
     setChildrenInline(false);
 
+    while (beforeChild && beforeChild->parent() && beforeChild->parent() != this) {
+        beforeChild = beforeChild->parent();
+    }
+    if (beforeChild && beforeChild->parent() != this) {
+        beforeChild = nullptr;
+    }
+
     if (newChild->isPositioned()) {
         RenderContainer::addChild(newChild, beforeChild);
         return;
@@ -399,13 +406,17 @@ void RenderFlex::layoutFlexItems(bool relayoutChildren)
             box->calcMinMaxWidth();
         }
 
-        // Resolve min/max main-axis constraints
+        // Resolve min/max main-axis constraints (W3C Flexbox §4.5 automatic minimum size)
         const Length &minMainLen = isRow ? cs->minWidth() : cs->minHeight();
         const Length &maxMainLen = isRow ? cs->maxWidth() : cs->maxHeight();
         if (!minMainLen.isAuto() && isLengthDefinite(minMainLen, availMain)) {
             fi.minMain = resolveBorderBoxLength(box, minMainLen, qMax(0, availMain), isRow);
         } else {
             fi.minMain = 0.0;
+        }
+        if (isRow && fi.minMain == 0.0 && cs->overflowX() == OVISIBLE &&
+            cs->width().isAuto() && cs->flexBasis().isAuto() && box->minWidth() > 0) {
+            fi.minMain = static_cast<double>(box->minWidth());
         }
         if (!maxMainLen.isAuto() && !maxMainLen.isUndefined() && isLengthDefinite(maxMainLen, availMain)) {
             fi.maxMain = resolveBorderBoxLength(box, maxMainLen, qMax(0, availMain), isRow);

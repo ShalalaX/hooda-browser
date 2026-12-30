@@ -76,6 +76,9 @@ private:
     QListWidget *m_bookmarksList = nullptr;
 
     // Extensions
+    QLineEdit *m_storeSearchInput = nullptr;
+    QListWidget *m_storeResultsList = nullptr;
+    QLineEdit *m_extUrlInput = nullptr;
     QListWidget *m_extensionsList = nullptr;
     QLabel *m_extensionsStatus = nullptr;
 };

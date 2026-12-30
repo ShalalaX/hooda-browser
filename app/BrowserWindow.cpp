@@ -26,6 +26,7 @@
 #include <QLineEdit>
 #include <QMenu>
 #include <QMenuBar>
+#include <QMessageBox>
 #include <QPalette>
 #include <QPlainTextEdit>
 #include <QProgressBar>
@@ -876,6 +877,13 @@ BrowserWindow::BrowserWindow(const QUrl &initialUrl, bool privateMode, QWidget *
             this, &BrowserWindow::rebuildBookmarksBar);
     connect(&Hooda::ExtensionManager::instance(), &Hooda::ExtensionManager::extensionsChanged,
             this, &BrowserWindow::rebuildExtensionsBar);
+    connect(&Hooda::ExtensionManager::instance(), &Hooda::ExtensionManager::installFromUrlFinished,
+            this, [this](bool ok, const QString &, const QString &msg) {
+        statusBar()->showMessage(msg, 6000);
+        if (!ok) {
+            QMessageBox::warning(this, QStringLiteral("Extension install"), msg);
+        }
+    });
 
     Hooda::ExtensionManager::instance().setTabCallbacks(
         [this]() -> QJsonArray {
@@ -1011,6 +1019,7 @@ void BrowserWindow::setupUi() {
 
     m_urlBar = new QLineEdit(omnibox);
     m_urlBar->setObjectName(QStringLiteral("UrlInput"));
+    m_urlBar->setMinimumWidth(120);
     m_urlBar->setClearButtonEnabled(true);
     updateUrlPlaceholder();
     connect(m_urlBar, &QLineEdit::returnPressed, this, &BrowserWindow::onAddressEntered);
@@ -1364,6 +1373,17 @@ KHTMLPart *BrowserWindow::createTab(const QUrl &url) {
             this, [this, part](const QUrl &reqUrl, const KParts::OpenUrlArguments &, const KParts::BrowserArguments &bargs) {
         if (reqUrl.toString() == QLatin1String("about:settings")) {
             openSettingsTab();
+            return;
+        }
+        if (Hooda::ExtensionManager::isExtensionInstallUrl(reqUrl)) {
+            const QString fname = reqUrl.fileName().isEmpty() ? reqUrl.toDisplayString() : reqUrl.fileName();
+            const auto ans = QMessageBox::question(
+                this, QStringLiteral("Install extension"),
+                QStringLiteral("Install extension package \"%1\" in Hooda?").arg(fname));
+            if (ans == QMessageBox::Yes) {
+                statusBar()->showMessage(QStringLiteral("Downloading extension %1...").arg(fname));
+                Hooda::ExtensionManager::instance().installFromUrl(reqUrl);
+            }
             return;
         }
         if (bargs.newTab() || bargs.forcesNewWindow()) {

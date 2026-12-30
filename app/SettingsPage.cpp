@@ -398,30 +398,67 @@ QWidget *SettingsPage::buildExtensionsSection() {
     title->setObjectName(QStringLiteral("SectionHeading"));
     lay->addWidget(title);
 
-    auto *installCard = makeCard(
-        w, QStringLiteral("Chrome and Firefox WebExtensions"),
-        QStringLiteral("Load an unpacked folder or install a packaged .zip, .xpi, or .crx extension. "
-                       "Content scripts, styles, toolbar popups, storage, and network blocking run in Hooda."));
+    // 1. Firefox Add-ons & Chrome Web Store installer card
+    auto *storeCard = makeCard(
+        w, QStringLiteral("Install from Firefox Add-ons or Chrome Web Store"),
+        QStringLiteral("Search Firefox Add-ons directly, or paste any Firefox Add-ons URL, Chrome Web Store URL, or direct .xpi/.crx link."));
 
-    auto *btnRow = new QHBoxLayout();
-    auto *loadUnpackedBtn = new QPushButton(QStringLiteral("Load unpacked folder..."), installCard);
-    auto *installPkgBtn = new QPushButton(QStringLiteral("Install package (.zip, .xpi, .crx)..."), installCard);
+    auto *searchRow = new QHBoxLayout();
+    m_storeSearchInput = new QLineEdit(storeCard);
+    m_storeSearchInput->setPlaceholderText(QStringLiteral("Search Firefox Add-ons (e.g. uBlock Origin, Dark Reader)..."));
+    auto *searchBtn = new QPushButton(QStringLiteral("Search store"), storeCard);
+    searchRow->addWidget(m_storeSearchInput, 1);
+    searchRow->addWidget(searchBtn);
+    qobject_cast<QVBoxLayout *>(storeCard->layout())->addLayout(searchRow);
+
+    m_storeResultsList = new QListWidget(storeCard);
+    m_storeResultsList->setMinimumHeight(140);
+    m_storeResultsList->setMaximumHeight(200);
+    m_storeResultsList->setVisible(false);
+    qobject_cast<QVBoxLayout *>(storeCard->layout())->addWidget(m_storeResultsList);
+
+    auto *storeInstallRow = new QHBoxLayout();
+    auto *installSelectedStoreBtn = new QPushButton(QStringLiteral("Install selected from store"), storeCard);
+    installSelectedStoreBtn->setVisible(false);
+    auto *openAmoBtn = new QPushButton(QStringLiteral("Browse Firefox Add-ons"), storeCard);
+    openAmoBtn->setObjectName(QStringLiteral("SecondaryButton"));
+    auto *openCwsBtn = new QPushButton(QStringLiteral("Browse Chrome Web Store"), storeCard);
+    openCwsBtn->setObjectName(QStringLiteral("SecondaryButton"));
+    storeInstallRow->addWidget(installSelectedStoreBtn);
+    storeInstallRow->addWidget(openAmoBtn);
+    storeInstallRow->addWidget(openCwsBtn);
+    storeInstallRow->addStretch();
+    qobject_cast<QVBoxLayout *>(storeCard->layout())->addLayout(storeInstallRow);
+
+    auto *urlRow = new QHBoxLayout();
+    m_extUrlInput = new QLineEdit(storeCard);
+    m_extUrlInput->setPlaceholderText(QStringLiteral("Paste Firefox Add-ons, Chrome Web Store, or .xpi/.crx URL..."));
+    auto *installUrlBtn = new QPushButton(QStringLiteral("Install from URL"), storeCard);
+    urlRow->addWidget(m_extUrlInput, 1);
+    urlRow->addWidget(installUrlBtn);
+    qobject_cast<QVBoxLayout *>(storeCard->layout())->addLayout(urlRow);
+
+    auto *localRow = new QHBoxLayout();
+    auto *loadUnpackedBtn = new QPushButton(QStringLiteral("Load unpacked folder..."), storeCard);
+    loadUnpackedBtn->setObjectName(QStringLiteral("SecondaryButton"));
+    auto *installPkgBtn = new QPushButton(QStringLiteral("Install local file (.zip, .xpi, .crx)..."), storeCard);
     installPkgBtn->setObjectName(QStringLiteral("SecondaryButton"));
-    btnRow->addWidget(loadUnpackedBtn);
-    btnRow->addWidget(installPkgBtn);
-    btnRow->addStretch();
-    qobject_cast<QVBoxLayout *>(installCard->layout())->addLayout(btnRow);
+    localRow->addWidget(loadUnpackedBtn);
+    localRow->addWidget(installPkgBtn);
+    localRow->addStretch();
+    qobject_cast<QVBoxLayout *>(storeCard->layout())->addLayout(localRow);
 
-    m_extensionsStatus = new QLabel(QString(), installCard);
+    m_extensionsStatus = new QLabel(QString(), storeCard);
     m_extensionsStatus->setObjectName(QStringLiteral("CardSubtitle"));
     m_extensionsStatus->setWordWrap(true);
-    qobject_cast<QVBoxLayout *>(installCard->layout())->addWidget(m_extensionsStatus);
-    lay->addWidget(installCard);
+    qobject_cast<QVBoxLayout *>(storeCard->layout())->addWidget(m_extensionsStatus);
+    lay->addWidget(storeCard);
 
+    // 2. Installed extensions list
     auto *listCard = makeCard(w, QStringLiteral("Installed extensions"),
                               QStringLiteral("Select an extension to turn it on or off, or remove it."));
     m_extensionsList = new QListWidget(listCard);
-    m_extensionsList->setMinimumHeight(230);
+    m_extensionsList->setMinimumHeight(210);
     qobject_cast<QVBoxLayout *>(listCard->layout())->addWidget(m_extensionsList);
 
     auto *actionRow = new QHBoxLayout();
@@ -434,6 +471,77 @@ QWidget *SettingsPage::buildExtensionsSection() {
     qobject_cast<QVBoxLayout *>(listCard->layout())->addLayout(actionRow);
     lay->addWidget(listCard);
     lay->addStretch();
+
+    auto runStoreSearch = [this]() {
+        const QString q = m_storeSearchInput->text().trimmed();
+        if (q.isEmpty()) return;
+        m_extensionsStatus->setText(QStringLiteral("Searching Firefox Add-ons for \"%1\"...").arg(q));
+        Hooda::ExtensionManager::instance().searchFirefoxStore(q);
+    };
+    connect(searchBtn, &QPushButton::clicked, this, runStoreSearch);
+    connect(m_storeSearchInput, &QLineEdit::returnPressed, this, runStoreSearch);
+
+    connect(&Hooda::ExtensionManager::instance(), &Hooda::ExtensionManager::storeSearchFinished,
+            this, [this, installSelectedStoreBtn](const QVector<Hooda::StoreExtensionItem> &results, const QString &err) {
+        if (!m_storeResultsList) return;
+        m_storeResultsList->clear();
+        if (!err.isEmpty()) {
+            m_extensionsStatus->setText(err);
+            m_storeResultsList->setVisible(false);
+            installSelectedStoreBtn->setVisible(false);
+            return;
+        }
+        for (const auto &it : results) {
+            const QString line = QStringLiteral("%1  v%2  ·  %3 users  —  %4")
+                .arg(it.name, it.version, QString::number(it.users), it.summary.left(90));
+            auto *row = new QListWidgetItem(line);
+            row->setData(Qt::UserRole, it.downloadUrl);
+            row->setData(Qt::UserRole + 1, it.name);
+            m_storeResultsList->addItem(row);
+        }
+        m_storeResultsList->setVisible(!results.isEmpty());
+        installSelectedStoreBtn->setVisible(!results.isEmpty());
+        m_extensionsStatus->setText(QStringLiteral("Found %1 extension(s) on Firefox Add-ons. Select one and choose Install.").arg(results.size()));
+    });
+
+    auto installSelectedFromStore = [this]() {
+        if (auto *it = m_storeResultsList->currentItem()) {
+            const QString dlUrl = it->data(Qt::UserRole).toString();
+            const QString name = it->data(Qt::UserRole + 1).toString();
+            m_extensionsStatus->setText(QStringLiteral("Downloading and installing %1...").arg(name));
+            Hooda::ExtensionManager::instance().installFromUrl(QUrl(dlUrl));
+        }
+    };
+    connect(installSelectedStoreBtn, &QPushButton::clicked, this, installSelectedFromStore);
+    connect(m_storeResultsList, &QListWidget::itemDoubleClicked, this, [installSelectedFromStore](QListWidgetItem *) {
+        installSelectedFromStore();
+    });
+
+    connect(openAmoBtn, &QPushButton::clicked, this, [this]() {
+        Q_EMIT openUrlRequested(QStringLiteral("https://addons.mozilla.org/en-US/firefox/extensions/"));
+    });
+    connect(openCwsBtn, &QPushButton::clicked, this, [this]() {
+        Q_EMIT openUrlRequested(QStringLiteral("https://chromewebstore.google.com/"));
+    });
+
+    auto runUrlInstall = [this]() {
+        const QString u = m_extUrlInput->text().trimmed();
+        if (u.isEmpty()) return;
+        m_extensionsStatus->setText(QStringLiteral("Downloading and installing extension..."));
+        Hooda::ExtensionManager::instance().installFromUrl(QUrl::fromUserInput(u));
+    };
+    connect(installUrlBtn, &QPushButton::clicked, this, runUrlInstall);
+    connect(m_extUrlInput, &QLineEdit::returnPressed, this, runUrlInstall);
+
+    connect(&Hooda::ExtensionManager::instance(), &Hooda::ExtensionManager::installFromUrlFinished,
+            this, [this](bool ok, const QString &, const QString &msg) {
+        if (m_extensionsStatus) {
+            m_extensionsStatus->setText(msg);
+        }
+        if (ok && m_extUrlInput) {
+            m_extUrlInput->clear();
+        }
+    });
 
     connect(loadUnpackedBtn, &QPushButton::clicked, this, [this]() {
         const QString dir = QFileDialog::getExistingDirectory(this, QStringLiteral("Select unpacked extension folder"));

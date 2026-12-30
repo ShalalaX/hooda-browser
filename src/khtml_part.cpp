@@ -4303,6 +4303,9 @@ void KHTMLPart::loadFrameElement(DOM::HTMLPartContainerElementImpl *frame, const
         KParts::ReadOnlyPart *part = createPart(d->m_view->viewport(), this,
                                                 QString::fromLatin1("text/html"),
                                                 khtml, dummy, QStringList());
+        if (!part) {
+            return;
+        }
         // We navigate it to about:blank to setup an empty one, but we do it
         // before hooking up the signals and extensions, so that any sync emit
         // of completed by the kid doesn't cause us to be marked as completed.
@@ -4652,6 +4655,9 @@ bool KHTMLPart::navigateChild(khtml::ChildFrame *child, const QUrl &url)
 void KHTMLPart::connectToChildPart(khtml::ChildFrame *child, KParts::ReadOnlyPart *part,
                                    const QString &mimetype)
 {
+    if (!child || !part) {
+        return;
+    }
     // qCDebug(KHTML_LOG) << "we:" << this << "kid:" << child << part << mimetype;
 
     part->setObjectName(child->m_name);
@@ -4661,7 +4667,9 @@ void KHTMLPart::connectToChildPart(khtml::ChildFrame *child, KParts::ReadOnlyPar
         if (!qobject_cast<KHTMLPart *>(p) && child->m_jscript) {
             child->m_jscript->clear();
         }
-        partManager()->removePart(p);
+        if (partManager()) {
+            partManager()->removePart(p);
+        }
         delete p;
         child->m_scriptable.clear();
     }
@@ -4673,7 +4681,7 @@ void KHTMLPart::connectToChildPart(khtml::ChildFrame *child, KParts::ReadOnlyPar
         child->m_partContainerElement.data()->setWidget(part->widget());
     }
 
-    if (child->m_type != khtml::ChildFrame::Object) {
+    if (child->m_type != khtml::ChildFrame::Object && partManager()) {
         partManager()->addPart(part, false);
     }
 //  else
@@ -4753,6 +4761,22 @@ KParts::ReadOnlyPart *KHTMLPart::createPart(QWidget *parentWidget,
         QString &serviceName, QStringList &serviceTypes,
         const QStringList &params)
 {
+    // Hooda zero-KF5 native child KHTMLPart creation for <iframe> and <frame> elements
+    if (serviceName == QLatin1String("khtml") ||
+        mimetype == QLatin1String("text/html") ||
+        mimetype == QLatin1String("application/xhtml+xml") ||
+        mimetype == QLatin1String("text/xml") ||
+        mimetype == QLatin1String("application/xml") ||
+        mimetype == QLatin1String("text/plain")) {
+        serviceName = QStringLiteral("khtml");
+        auto *childPart = new KHTMLPart(parentWidget, parent, BrowserViewGUI);
+        childPart->setJScriptEnabled(jScriptEnabled());
+        childPart->setAutoloadImages(autoloadImages());
+        childPart->setJavaEnabled(false);
+        childPart->setPluginsEnabled(false);
+        return childPart;
+    }
+
     QString constr;
     if (!serviceName.isEmpty()) {
         constr.append(QString::fromLatin1("DesktopEntryName == '%1'").arg(serviceName));

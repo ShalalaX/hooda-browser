@@ -3,6 +3,7 @@
 #include <NexusJSRuntime.h>
 #include <ecma/kjs_proxy.h>
 #include <khtml_part.h>
+#include <kio/jobclasses.h>
 #include <dom/dom_doc.h>
 #include <dom/dom_element.h>
 #include <xml/dom_docimpl.h>
@@ -14,8 +15,12 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonDocument>
+#include <QNetworkAccessManager>
+#include <QNetworkReply>
+#include <QNetworkRequest>
 #include <QRegularExpression>
 #include <QStandardPaths>
+#include <QUrlQuery>
 #include <QUuid>
 
 #include <zlib.h>
@@ -569,6 +574,211 @@ QString ExtensionManager::installFromPackage(const QString &archivePath, QString
     const QString id = installFromFolder(stagingDir, true /*copyToManaged*/, errOut);
     QDir(stagingDir).removeRecursively();
     return id;
+}
+
+bool ExtensionManager::isExtensionInstallUrl(const QUrl &url) {
+    if (!url.isValid()) return false;
+    const QString path = url.path().toLower();
+    if (path.endsWith(QLatin1String(".xpi")) || path.endsWith(QLatin1String(".crx"))) {
+        return true;
+    }
+    const QString host = url.host().toLower();
+    if (host == QLatin1String("addons.mozilla.org") && path.contains(QLatin1String("/downloads/file/"))) {
+        return true;
+    }
+    if (host == QLatin1String("clients2.google.com") && path.contains(QLatin1String("/service/update2/crx"))) {
+        return true;
+    }
+    return false;
+}
+
+QString ExtensionManager::extractChromeStoreId(const QString &input) {
+    const QString trimmed = input.trimmed();
+    // Raw 32-character Chrome extension ID (lowercase a-p)
+    QRegularExpression rawIdRe(QStringLiteral("^[a-p]{32}$"));
+    if (rawIdRe.match(trimmed).hasMatch()) {
+        return trimmed;
+    }
+    if (trimmed.contains(QLatin1String("chromewebstore.google.com"), Qt::CaseInsensitive) ||
+        trimmed.contains(QLatin1String("chrome.google.com/webstore"), Qt::CaseInsensitive)) {
+        QRegularExpression urlIdRe(QStringLiteral("/([a-p]{32})(?:[/?#]|$)"));
+        auto m = urlIdRe.match(trimmed);
+        if (m.hasMatch()) return m.captured(1);
+    }
+    return QString();
+}
+
+QString ExtensionManager::extractFirefoxAmoSlug(const QString &input) {
+    const QString trimmed = input.trimmed();
+    if (!trimmed.contains(QLatin1String("addons.mozilla.org"), Qt::CaseInsensitive)) {
+        return QString();
+    }
+    QRegularExpression re(QStringLiteral("/addon/([^/?#]+)"));
+    auto m = re.match(trimmed);
+    return m.hasMatch() ? m.captured(1) : QString();
+}
+
+static QString pickLocalizedJsonString(const QJsonValue &val) {
+    if (val.isString()) return val.toString();
+    if (val.isObject()) {
+        const QJsonObject o = val.toObject();
+        if (o.contains(QStringLiteral("en-US"))) return o.value(QStringLiteral("en-US")).toString();
+        if (o.contains(QStringLiteral("en"))) return o.value(QStringLiteral("en")).toString();
+        if (!o.isEmpty()) return o.begin().value().toString();
+    }
+    return QString();
+}
+
+void ExtensionManager::downloadAndInstallPackage(const QUrl &pkgUrl, const QString &displayLabel) {
+    if (!pkgUrl.isValid()) {
+        Q_EMIT installFromUrlFinished(false, QString(), QStringLiteral("Invalid extension download URL."));
+        return;
+    }
+    QNetworkRequest req(pkgUrl);
+    req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+    req.setHeader(QNetworkRequest::UserAgentHeader,
+                  QStringLiteral("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Hooda/0.3"));
+
+    QNetworkReply *reply = KIO::TransferJob::networkManager()->get(req);
+    connect(reply, &QNetworkReply::finished, this, [this, reply, displayLabel]() {
+        reply->deleteLater();
+        if (reply->error() != QNetworkReply::NoError) {
+            Q_EMIT installFromUrlFinished(false, QString(),
+                QStringLiteral("Could not download %1: %2").arg(displayLabel, reply->errorString()));
+            return;
+        }
+        const QByteArray bytes = reply->readAll();
+        if (bytes.size() < 22) {
+            Q_EMIT installFromUrlFinished(false, QString(),
+                QStringLiteral("Downloaded file for %1 was empty or invalid.").arg(displayLabel));
+            return;
+        }
+
+        const QString dlDir = storageRoot() + QStringLiteral("/downloads");
+        QDir().mkpath(dlDir);
+        const QString tmpPath = dlDir + QLatin1Char('/') + QUuid::createUuid().toString(QUuid::Id128) + QStringLiteral(".pkg");
+        QFile f(tmpPath);
+        if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            Q_EMIT installFromUrlFinished(false, QString(), QStringLiteral("Could not save downloaded extension package."));
+            return;
+        }
+        f.write(bytes);
+        f.close();
+
+        QString err;
+        const QString id = installFromPackage(tmpPath, &err);
+        QFile::remove(tmpPath);
+        if (id.isEmpty()) {
+            Q_EMIT installFromUrlFinished(false, QString(), QStringLiteral("Install failed: %1").arg(err));
+        } else {
+            Q_EMIT installFromUrlFinished(true, id, QStringLiteral("Installed %1.").arg(id));
+        }
+    });
+}
+
+void ExtensionManager::installFromUrl(const QUrl &url) {
+    const QString raw = url.toString().trimmed();
+    if (raw.isEmpty()) {
+        Q_EMIT installFromUrlFinished(false, QString(), QStringLiteral("Enter a store or package URL."));
+        return;
+    }
+
+    // 1. Chrome Web Store URL or 32-char extension ID -> official CRX3 download endpoint
+    const QString chromeId = extractChromeStoreId(raw);
+    if (!chromeId.isEmpty()) {
+        const QUrl crxUrl(QStringLiteral(
+            "https://clients2.google.com/service/update2/crx?response=redirect&acceptformat=crx2,crx3&prodversion=131.0&x=id%3D%1%26uc")
+            .arg(chromeId));
+        downloadAndInstallPackage(crxUrl, QStringLiteral("Chrome extension %1").arg(chromeId));
+        return;
+    }
+
+    // 2. Firefox Add-ons (AMO) detail page -> query AMO v5 API for latest signed .xpi URL
+    const QString amoSlug = extractFirefoxAmoSlug(raw);
+    if (!amoSlug.isEmpty()) {
+        const QUrl apiUrl(QStringLiteral("https://addons.mozilla.org/api/v5/addons/addon/%1/")
+                              .arg(QString::fromUtf8(QUrl::toPercentEncoding(amoSlug))));
+        QNetworkRequest req(apiUrl);
+        req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+        req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("Hooda/0.3"));
+        QNetworkReply *reply = KIO::TransferJob::networkManager()->get(req);
+        connect(reply, &QNetworkReply::finished, this, [this, reply, amoSlug]() {
+            reply->deleteLater();
+            if (reply->error() != QNetworkReply::NoError) {
+                Q_EMIT installFromUrlFinished(false, QString(),
+                    QStringLiteral("Could not look up Firefox add-on '%1': %2").arg(amoSlug, reply->errorString()));
+                return;
+            }
+            const QJsonObject obj = QJsonDocument::fromJson(reply->readAll()).object();
+            const QString xpiUrl = obj.value(QStringLiteral("current_version")).toObject()
+                                      .value(QStringLiteral("file")).toObject()
+                                      .value(QStringLiteral("url")).toString();
+            if (xpiUrl.isEmpty()) {
+                Q_EMIT installFromUrlFinished(false, QString(),
+                    QStringLiteral("No downloadable .xpi file found for '%1'.").arg(amoSlug));
+                return;
+            }
+            downloadAndInstallPackage(QUrl(xpiUrl), amoSlug);
+        });
+        return;
+    }
+
+    // 3. Direct .xpi / .crx / .zip URL (e.g. GitHub Releases or AMO file download link)
+    downloadAndInstallPackage(url, url.fileName().isEmpty() ? raw : url.fileName());
+}
+
+void ExtensionManager::searchFirefoxStore(const QString &query) {
+    const QString q = query.trimmed();
+    if (q.isEmpty()) {
+        Q_EMIT storeSearchFinished({}, QStringLiteral("Enter a search term."));
+        return;
+    }
+
+    QUrl apiUrl(QStringLiteral("https://addons.mozilla.org/api/v5/addons/search/"));
+    QUrlQuery uq;
+    uq.addQueryItem(QStringLiteral("q"), q);
+    uq.addQueryItem(QStringLiteral("type"), QStringLiteral("extension"));
+    uq.addQueryItem(QStringLiteral("page_size"), QStringLiteral("12"));
+    apiUrl.setQuery(uq);
+
+    QNetworkRequest req(apiUrl);
+    req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+    req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("Hooda/0.3"));
+
+    QNetworkReply *reply = KIO::TransferJob::networkManager()->get(req);
+    connect(reply, &QNetworkReply::finished, this, [this, reply]() {
+        reply->deleteLater();
+        if (reply->error() != QNetworkReply::NoError) {
+            Q_EMIT storeSearchFinished({}, QStringLiteral("Store search failed: %1").arg(reply->errorString()));
+            return;
+        }
+        const QJsonObject root = QJsonDocument::fromJson(reply->readAll()).object();
+        const QJsonArray resultsArr = root.value(QStringLiteral("results")).toArray();
+
+        QVector<StoreExtensionItem> out;
+        for (const QJsonValue &rv : resultsArr) {
+            if (!rv.isObject()) continue;
+            const QJsonObject o = rv.toObject();
+            const QJsonObject curVer = o.value(QStringLiteral("current_version")).toObject();
+            const QString dlUrl = curVer.value(QStringLiteral("file")).toObject()
+                                        .value(QStringLiteral("url")).toString();
+            if (dlUrl.isEmpty()) continue;
+
+            StoreExtensionItem item;
+            item.slug = o.value(QStringLiteral("slug")).toString();
+            item.name = pickLocalizedJsonString(o.value(QStringLiteral("name")));
+            item.summary = pickLocalizedJsonString(o.value(QStringLiteral("summary")));
+            item.version = curVer.value(QStringLiteral("version")).toString();
+            item.downloadUrl = dlUrl;
+            item.pageUrl = o.value(QStringLiteral("url")).toString();
+            item.users = o.value(QStringLiteral("average_daily_users")).toInt(0);
+            item.source = QStringLiteral("Firefox Add-ons");
+            if (!item.name.isEmpty()) {
+                out.append(item);
+            }
+        }
+        Q_EMIT storeSearchFinished(out, out.isEmpty() ? QStringLiteral("No extensions matched that search.") : QString());
+    });
 }
 
 bool ExtensionManager::setExtensionEnabled(const QString &id, bool enabled) {
